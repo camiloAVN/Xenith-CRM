@@ -73,7 +73,7 @@ export const teamMembers: TeamMember[] = [
     ],
     social: [
       { icon: Linkedin, label: 'LinkedIn', href: 'https://www.linkedin.com/in/david-alfonso-rengifo-b663bb258/' },
-      { icon: Mail, label: 'Email', href: 'mailto:david.reginfo@xenith.com.co' },
+      { icon: Mail, label: 'Email', href: 'mailto:david.rengifo@xenith.com.co' },
     ],
     accentColor: 'cyan',
     gradientFrom: 'from-cyan-600',
