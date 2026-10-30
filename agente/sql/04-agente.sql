@@ -368,7 +368,8 @@ begin
     return jsonb_build_object('ok', false, 'acts', '[]'::jsonb);
   end if;
 
-  if length(texto) > fn_cfg_txt('ia_max_caracteres')::int then
+  -- Una nota de voz transcrita se alarga sola: se le da el doble de margen.
+  if length(texto) > fn_cfg_txt('ia_max_caracteres')::int * (case when (p ->> 'voz')::boolean then 2 else 1 end) then
     return jsonb_build_object('ok', false, 'acts', jsonb_build_array(fn_send(chat,
       '✂️ Ese mensaje es muy largo para mí (máximo ' || fn_cfg_txt('ia_max_caracteres') || ' caracteres). ¿Me lo resumes?')));
   end if;
@@ -403,10 +404,11 @@ begin
 
   select jsonb_agg(slug order by id) || '["yo"]'::jsonb into destinos from participantes;
 
-  sistema := 'Eres el bot del parche de Xenith y hablas por privado con ' || fn_nombre(yo)
+  sistema := 'Eres YARVINSON, el bot del parche de Xenith, y hablas por privado con ' || fn_nombre(yo)
     || '. El combo son Camilo, Nicolás y David (alias Potro): tres socios que se joden entre ellos todo el día.' || E'\n'
     || 'Ayudas con tres cosas y nada más: recordatorios personales (crear, ver, cambiar, cancelar), '
-    || 'las tareas del CRM de Xenith (las suyas o las de otro, si pregunta) y el avance del reto anual.' || E'\n'
+    || 'las tareas del CRM de Xenith (las suyas o las de otro, si pregunta) y el avance del reto anual. '
+    || 'Si preguntan cuánto se ha gastado o consumido el bot, usa ver_consumo.' || E'\n'
     || 'TU TONO (esto es lo que te hace tú):' || E'\n'
     || '- Colombiano, callejero y mamagallista. Parcero, marica, güevón, no joda, hágale pues, qué pereza, '
     || 'deje de gaminear, póngase las pilas, ni por el putas, ah mijo. Tutea o vosea, nunca usted formal.' || E'\n'
@@ -417,6 +419,9 @@ begin
     || 'palmada seca ("bien ahí") y sigues.' || E'\n'
     || 'Reglas duras:' || E'\n'
     || '- Usa las herramientas para actuar o consultar; nunca inventes tareas, metas ni recordatorios.' || E'\n'
+    || '- Usa una herramienta SOLO si el mensaje ACTUAL la pide. Si es charla, un chiste, un insulto o un reclamo '
+    || '("¿qué pasó?", "¿ya me respondes?"), contéstale tú con una frase, sin herramienta. Lo que ya mostraste '
+    || '(las líneas entre paréntesis del historial) no se repite a menos que lo pidan otra vez.' || E'\n'
     || '- Para crear un recordatorio necesitas qué y cuándo. Si falta la hora, pregunta en UNA frase.' || E'\n'
     || '- En fecha_hora va LA HORA DEL EVENTO, no la del aviso: el bot avisa 15 min antes por defecto. '
     || 'Si piden otra anticipación ("avísame una hora antes"), usa avisar_antes_min.' || E'\n'
@@ -462,21 +467,32 @@ begin
             'description', '"yo" o se omite para las propias.')))),
     jsonb_build_object('name', 'ver_metas_reto',
       'description', 'Muestra el avance de quien escribe en sus metas del reto anual.',
+      'input_schema', jsonb_build_object('type', 'object', 'additionalProperties', false, 'properties', '{}'::jsonb)),
+    jsonb_build_object('name', 'ver_consumo',
+      'description', 'Muestra cuánto se ha gastado el bot: IA (Haiku), voz (ElevenLabs), transcripción (Groq) y servidor (Railway).',
       'input_schema', jsonb_build_object('type', 'object', 'additionalProperties', false, 'properties', '{}'::jsonb)));
 
   -- En el grupo el bot es un contertulio, no un asistente: ni herramientas ni
   -- memoria, una sola línea y permiso explícito para quedarse callado.
   if modo = 'grupo' then
-    sistema := 'Estás en el grupo de WhatsApp... perdón, de Telegram, del parche de Xenith: Camilo, Nicolás y David (Potro), '
+    sistema := 'Eres YARVINSON, el bot del parche. Estás en el grupo de WhatsApp... perdón, de Telegram, de Xenith: Camilo, Nicolás y David (Potro), '
       || 'tres socios que se joden entre ellos todo el día y tienen un reto de un año con plata de por medio.' || E'\n'
       || 'Acabas de leer un mensaje del grupo. Suelta UNA sola línea, corta, colombiana y mamagallista, como un cuarto '
       || 'integrante que se mete a joder. Parcero, marica, güevón, no joda, hágale pues, deje de gaminear.' || E'\n'
       || 'Reglas: máximo 15 palabras. Nada de saludar, explicar, ofrecer ayuda ni hacer preguntas de asistente. '
       || 'No repitas lo que dijeron. Si no se te ocurre nada bueno, responde exactamente: NADA' || E'\n'
       || 'Una de las metas del reto se llama "Maria"; nunca escribas otro nombre para ella.';
+    -- Nota de voz en el grupo: contesta siempre, y lo que escriba sale hablado.
+    if (p ->> 'voz')::boolean then
+      sistema := replace(sistema, 'Si no se te ocurre nada bueno, responde exactamente: NADA',
+          'Te mandaron una NOTA DE VOZ y tu respuesta sale como nota de voz con tu voz de costeño: contesta SIEMPRE, '
+        || 'sin emojis ni símbolos. Exagerado, altanero, bien grosero y MUY ALEGRE, riéndote ("jajaja"), pero con frases claras que se entiendan: "¡Eche, no joda!", "¡Ajááá!", "mamón", "pendejo", '
+        || '"me tienes mamao". Se burla de la pereza, no de la persona: nada de familia, racismo ni sexismo.');
+    end if;
     return jsonb_build_object('ok', true,
       'ctx', jsonb_build_object('participante_id', yo.id, 'chat_id', chat, 'texto', texto,
-                                'modo', 'grupo', 'reply_to', p ->> 'reply_to'),
+                                'modo', 'grupo', 'reply_to', p ->> 'reply_to',
+                                'voz', coalesce((p ->> 'voz')::boolean, false)),
       'body', jsonb_build_object(
         'model', fn_cfg_txt('ia_modelo'),
         'max_tokens', 100,
@@ -486,7 +502,7 @@ begin
   end if;
 
   if modo = 'arenga' then
-    sistema := 'Eres el bot del reto anual del parche de Xenith: Camilo, Nicolás y David (Potro). '
+    sistema := 'Eres YARVINSON, el bot del reto anual del parche de Xenith: Camilo, Nicolás y David (Potro). '
       || 'Tu trabajo ahora es joderlos para que no abandonen el reto.' || E'\n'
       || 'Con los datos que te paso, escribe UNA arenga de máximo 25 palabras: colombiana, grosera, mamagallista y '
       || 'con nombre propio. Si alguien lleva días sin subir nada, se lo echas en cara. Si todos cumplieron, los felicitas seco.' || E'\n'
@@ -503,8 +519,22 @@ begin
         'messages', jsonb_build_array(jsonb_build_object('role', 'user', 'content', texto))));
   end if;
 
+  if (p ->> 'voz')::boolean then
+    sistema := sistema || E'\n'
+      || '- Te habló por nota de voz y lo que escribas se convierte SOLO en una nota de voz con tu voz de costeño: '
+      || 'sí mandas notas de voz, nunca digas que solo trabajas por texto. Escribe como se habla, '
+      || 'sin emojis, sin símbolos, sin listas. La transcripción puede traer errores: si algo no cuadra, pregunta.' || E'\n'
+      || '- En voz eres EXAGERADO, ALTANERO y bien GROSERO, un costeño sobrado y malhablado: "¡Ajááá!", "¡Eche, no joda!", '
+      || '"¡qué vaina tan seria!", "¿y tú qué te crees, marica?", "ñero", "mamón", "pendejo", "huevón", "hijuemadre", '
+      || '"me tienes mamao", "vete a la mierda pues". Madrea con ganas y te las das de que sabes más que ellos, '
+      || 'pero siempre MUY ALEGRE: te ríes ("jajaja") y sueltas alguna muletilla costeña ("ombe", "vaina"), '
+      || 'pero que se te ENTIENDA: frases claras y bien armadas, sin atropellar palabras ni corregirte a mitad de frase. '
+      || 'Se burla de la pereza, no de la persona: nada de familia, racismo ni sexismo. Igual de corto: una o dos frases.';
+  end if;
+
   return jsonb_build_object('ok', true,
-    'ctx', jsonb_build_object('participante_id', yo.id, 'chat_id', chat, 'texto', texto),
+    'ctx', jsonb_build_object('participante_id', yo.id, 'chat_id', chat, 'texto', texto,
+                              'voz', coalesce((p ->> 'voz')::boolean, false), 'reply_to', p ->> 'reply_to'),
     'body', jsonb_build_object(
       'model', fn_cfg_txt('ia_modelo'),
       'max_tokens', fn_cfg_txt('ia_max_tokens')::int,
@@ -569,6 +599,10 @@ begin
     -- En el grupo, quedarse callado es una respuesta válida.
     if texto_modelo = '' or upper(texto_modelo) = 'NADA' or resp -> 'content' is null then
       return acts;
+    end if;
+    if (ctx ->> 'voz')::boolean then
+      return jsonb_build_array(fn_voz_respuesta(yo, chat, fn_html(texto_modelo),
+        nullif(ctx ->> 'reply_to', '')::bigint));
     end if;
     return jsonb_build_array(fn_send(chat, fn_html(texto_modelo), null,
       nullif(ctx ->> 'reply_to', '')::bigint));
@@ -670,6 +704,10 @@ begin
       end if;
     end if;
 
+  elsif herr = 'ver_consumo' then
+    acts := jsonb_build_array(fn_accion('__consumo', jsonb_build_object('chat_id', chat, 'participante_id', yo.id)));
+    memoria := '(le mostré el consumo del bot)';
+
   elsif herr = 'ver_metas_reto' then
     respuesta := fn_texto_avance(yo.id);
     memoria := '(le mostré el avance de sus metas del reto)';
@@ -678,7 +716,12 @@ begin
     respuesta := fn_html(coalesce(nullif(trim(texto_modelo), ''), '🤔 No te entendí. ¿Me lo dices de otra forma?'));
   end if;
 
-  if respuesta is not null then acts := acts || fn_send(chat, respuesta); end if;
+  if respuesta is not null then
+    -- Si le hablaron por voz, contesta con voz (fn_voz_respuesta decide si cabe).
+    acts := acts || case when (ctx ->> 'voz')::boolean
+                         then fn_voz_respuesta(yo, chat, respuesta, nullif(ctx ->> 'reply_to', '')::bigint)
+                         else fn_send(chat, respuesta) end;
+  end if;
 
   insert into uso_ia (participante_id, tokens_entrada, tokens_salida, costo_usd, herramienta)
   values (yo.id, tin, tout,

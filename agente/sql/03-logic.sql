@@ -135,7 +135,7 @@ language sql immutable as $$
       || E'/tareas — tus pendientes en Xenith\n'
       || E'/equipo — cómo va cada uno con lo suyo\n'
       || E'/recordatorios — tus recordatorios\n'
-      || E'/uso — cuánto se ha usado la IA'
+      || E'/uso — consumo de IA, voz y servidor'
 $$;
 
 create or replace function fn_texto_puntos() returns text
@@ -559,7 +559,7 @@ begin
     elsif cmd = '/recordatorios' then
       return acts || fn_send(yo.telegram_user_id, fn_texto_recordatorios(yo.id));
     else
-      return acts || fn_send(yo.telegram_user_id, fn_texto_uso_ia(yo.id));
+      return acts || fn_accion('__consumo', jsonb_build_object('chat_id', yo.telegram_user_id, 'participante_id', yo.id));
     end if;
   end if;
 
@@ -593,6 +593,23 @@ begin
     end if;
   end if;
 
+  -- Nota de voz por privado: la transcribe el workflow "Reto · Voz" y vuelve
+  -- por fn_voz_transcrita (05-voz.sql) como un mensaje normal marcado de voz.
+  -- En el grupo del reto también: ahí siempre contesta (una línea, citando la nota).
+  if msg ? 'voice' and (not es_grupo or chat = grupo) then
+    if coalesce(fn_cfg_txt('voz_activa'), 'false') <> 'true' then
+      return jsonb_build_array(fn_send(chat, 'Por ahora solo leo texto, parcero. Escríbemelo.', null, msg_id));
+    end if;
+    if (msg -> 'voice' ->> 'duration')::int > fn_cfg_txt('voz_max_segundos')::int then
+      return jsonb_build_array(fn_send(chat, '🎙️ Muy larga esa nota (máximo ' || fn_cfg_txt('voz_max_segundos')
+        || ' segundos). Resúmela, que no soy psicólogo.', null, msg_id));
+    end if;
+    return jsonb_build_array(fn_accion('__voz', jsonb_build_object(
+      'chat_id', chat, 'file_id', msg -> 'voice' ->> 'file_id', 'participante_id', yo.id,
+      'segundos', (msg -> 'voice' ->> 'duration')::int, 'modelo', fn_cfg_txt('voz_stt_modelo'),
+      'modo', case when es_grupo then 'grupo' end, 'reply_to', msg_id)));
+  end if;
+
   -- Conversación libre en privado: la atiende el agente de IA
   if not es_grupo and cmd is null and texto <> '' then
     return jsonb_build_array(fn_accion('__agente', jsonb_build_object(
@@ -606,6 +623,7 @@ begin
   if es_grupo and cmd is null and texto <> '' and archivo is null then
     if texto ilike '%@xenith26_bot%'
        or texto ~* '(^|\s)(bot|botito)(\s|,|\.|\?|!|$)'
+       or fn_invoca_yarvinson(texto)
        or coalesce((msg -> 'reply_to_message' -> 'from' ->> 'is_bot')::boolean, false)
        or fn_grupo_puede_opinar() then
       return jsonb_build_array(fn_accion('__agente', jsonb_build_object(

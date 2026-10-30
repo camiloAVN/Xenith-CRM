@@ -1,21 +1,33 @@
 {
   "name": "Reto · Ejecutar acciones",
-  "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "callerPolicy": "workflowsFromSameOwner" },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Bogota",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
   "nodes": [
     {
       "id": "a1b2c3d4-0001-4000-8000-000000000001",
       "name": "Recibe acciones",
       "type": "n8n-nodes-base.executeWorkflowTrigger",
       "typeVersion": 1.1,
-      "position": [0, 0],
-      "parameters": { "inputSource": "passthrough" }
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
     },
     {
       "id": "a1b2c3d4-0001-4000-8000-000000000002",
       "name": "Una acción por item",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [240, 0],
+      "position": [
+        240,
+        0
+      ],
       "parameters": {
         "language": "javaScript",
         "mode": "runOnceForAllItems",
@@ -27,11 +39,14 @@
       "name": "¿A dónde va?",
       "type": "n8n-nodes-base.switch",
       "typeVersion": 3.2,
-      "position": [480, 0],
+      "position": [
+        480,
+        0
+      ],
       "parameters": {
         "mode": "expression",
-        "numberOutputs": 3,
-        "output": "={{ $json.metodo === '__agente' ? 0 : ($json.metodo === '__tareas' ? 1 : 2) }}",
+        "numberOutputs": 5,
+        "output": "={{ ({ __agente: 0, __tareas: 1, __voz: 2, __tts: 2, __consumo: 3 })[$json.metodo] ?? 4 }}",
         "options": {}
       }
     },
@@ -40,12 +55,21 @@
       "name": "Agente IA",
       "type": "n8n-nodes-base.executeWorkflow",
       "typeVersion": 1.2,
-      "position": [760, -200],
+      "position": [
+        760,
+        -200
+      ],
       "parameters": {
         "source": "database",
-        "workflowId": { "__rl": true, "value": "__AGENTE_ID__", "mode": "id" },
+        "workflowId": {
+          "__rl": true,
+          "value": "__AGENTE_ID__",
+          "mode": "id"
+        },
         "mode": "once",
-        "options": { "waitForSubWorkflow": false }
+        "options": {
+          "waitForSubWorkflow": false
+        }
       }
     },
     {
@@ -53,12 +77,65 @@
       "name": "Tareas Xenith",
       "type": "n8n-nodes-base.executeWorkflow",
       "typeVersion": 1.2,
-      "position": [760, 0],
+      "position": [
+        760,
+        0
+      ],
       "parameters": {
         "source": "database",
-        "workflowId": { "__rl": true, "value": "__TAREAS_ID__", "mode": "id" },
+        "workflowId": {
+          "__rl": true,
+          "value": "__TAREAS_ID__",
+          "mode": "id"
+        },
         "mode": "once",
-        "options": { "waitForSubWorkflow": false }
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      }
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000007",
+      "name": "Voz",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        760,
+        400
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "__VOZ_ID__",
+          "mode": "id"
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      }
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000008",
+      "name": "Consumo",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        760,
+        600
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "__CONSUMO_ID__",
+          "mode": "id"
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": false
+        }
       }
     },
     {
@@ -66,7 +143,10 @@
       "name": "Telegram API",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [760, 200],
+      "position": [
+        760,
+        800
+      ],
       "onError": "continueRegularOutput",
       "parameters": {
         "method": "POST",
@@ -79,13 +159,65 @@
     }
   ],
   "connections": {
-    "Recibe acciones": { "main": [[{ "node": "Una acción por item", "type": "main", "index": 0 }]] },
-    "Una acción por item": { "main": [[{ "node": "¿A dónde va?", "type": "main", "index": 0 }]] },
+    "Recibe acciones": {
+      "main": [
+        [
+          {
+            "node": "Una acción por item",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Una acción por item": {
+      "main": [
+        [
+          {
+            "node": "¿A dónde va?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
     "¿A dónde va?": {
       "main": [
-        [{ "node": "Agente IA", "type": "main", "index": 0 }],
-        [{ "node": "Tareas Xenith", "type": "main", "index": 0 }],
-        [{ "node": "Telegram API", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Agente IA",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Tareas Xenith",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Voz",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Consumo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Telegram API",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     }
   }
