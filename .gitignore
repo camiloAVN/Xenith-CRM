@@ -51,3 +51,14 @@ backup.sql
 N8NTOKEN.txt
 METAS.txt
 agente/sql/02-seed.sql
+
+# volcados de base de datos y llaves (el repo es publico)
+backup*.sql
+*.dump
+*.sql.gz
+*.key
+*.p12
+*.pfx
+
+# configuracion local de MCP (puede llevar API keys)
+.mcp.json
