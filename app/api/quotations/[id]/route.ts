@@ -3,7 +3,8 @@ import { auth } from '@/auth'
 import { prisma } from '@/lib/db/prisma'
 import { quotationSchema } from '@/lib/validations/quotation'
 import { ZodError } from 'zod'
-import { Decimal } from '@prisma/client/runtime/library'
+import { buildQuotationData } from '@/lib/quotation/build'
+import { parseDueDate } from '@/lib/utils/due-date'
 
 // GET /api/quotations/[id] - Get single quotation
 export async function GET(
@@ -74,33 +75,10 @@ export async function PUT(
     const body = await request.json()
     const validatedData = quotationSchema.parse(body)
 
-    // Calculate totals
-    let subtotal = new Decimal(0)
-    const items = validatedData.items.map((item, index) => {
-      const itemTotal = new Decimal(item.quantity).times(new Decimal(item.unitPrice))
-      subtotal = subtotal.plus(itemTotal)
+    const { items, subtotal, discount, taxRate, tax, total } = buildQuotationData(validatedData)
 
-      return {
-        description: item.description,
-        quantity: item.quantity,
-        unitPrice: new Decimal(item.unitPrice),
-        total: itemTotal,
-        order: index,
-      }
-    })
-
-    const discount = validatedData.discount ? new Decimal(validatedData.discount) : new Decimal(0)
-    const taxRate = validatedData.tax ? new Decimal(validatedData.tax) : new Decimal(16)
-
-    const subtotalAfterDiscount = subtotal.minus(discount)
-    const tax = subtotalAfterDiscount.times(taxRate).dividedBy(100)
-    const total = subtotalAfterDiscount.plus(tax)
-
-    // Delete existing items and create new ones
-    await prisma.quotationItem.deleteMany({
-      where: { quotationId: id },
-    })
-
+    // deleteMany + create anidados en el mismo update: Prisma los corre en una
+    // transacción, así un fallo no deja la cotización sin ítems.
     const quotation = await prisma.quotation.update({
       where: { id },
       data: {
@@ -109,14 +87,16 @@ export async function PUT(
         clientId: validatedData.clientId,
         projectId: validatedData.projectId || null,
         status: validatedData.status,
-        validUntil: new Date(validatedData.validUntil),
+        validUntil: parseDueDate(validatedData.validUntil),
         subtotal,
         tax,
+        taxRate,
         discount,
         total,
         notes: validatedData.notes || null,
         terms: validatedData.terms || null,
         items: {
+          deleteMany: {},
           create: items,
         },
       },

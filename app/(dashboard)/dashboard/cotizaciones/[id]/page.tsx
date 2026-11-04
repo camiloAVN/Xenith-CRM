@@ -21,13 +21,10 @@ import {
 import { format } from 'date-fns'
 import { es } from 'date-fns/locale'
 import { statusLabels, statusColors, Quotation } from '@/lib/validations/quotation'
+import { formatCOP, formatPercent, groupByCategory } from '@/lib/quotation/calc'
+import { formatDueDate } from '@/lib/utils/due-date'
 
-function formatCurrency(amount: number): string {
-  return new Intl.NumberFormat('es-MX', {
-    style: 'currency',
-    currency: 'MXN',
-  }).format(amount)
-}
+const formatCurrency = (amount: number | string) => formatCOP(amount)
 
 export default function QuotationDetailPage({
   params,
@@ -148,31 +145,64 @@ export default function QuotationDetailPage({
               <h2 className="text-xl font-semibold">Conceptos</h2>
             </Card.Header>
             <Card.Content>
-              <div className="overflow-x-auto">
-                <Table>
-                  <thead>
-                    <tr>
-                      <th className="w-1/2">Descripcion</th>
-                      <th className="text-right">Cantidad</th>
-                      <th className="text-right">Precio Unit.</th>
-                      <th className="text-right">Total</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {quotationData.items.map((item, index) => (
-                      <tr key={item.id || index}>
-                        <td>{item.description}</td>
-                        <td className="text-right">{item.quantity}</td>
-                        <td className="text-right">
-                          {formatCurrency(Number(item.unitPrice))}
-                        </td>
-                        <td className="text-right font-medium text-green-400">
-                          {formatCurrency(Number(item.total))}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </Table>
+              <div className="space-y-6">
+                {groupByCategory(quotationData.items).map((group, groupIndex) => (
+                  <div key={group.name ?? `sin-categoria-${groupIndex}`}>
+                    {group.name && (
+                      <h3 className="text-sm font-semibold uppercase tracking-wide text-violet-300 mb-2">
+                        {group.name}
+                      </h3>
+                    )}
+                    <div className="overflow-x-auto">
+                      <Table>
+                        <thead>
+                          <tr>
+                            <th className="w-2/5">Descripcion</th>
+                            <th className="text-right">Cant.</th>
+                            <th className="text-right">Valor día</th>
+                            <th className="text-right">Días extra</th>
+                            <th className="text-right">Desc.</th>
+                            <th className="text-right">Total</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {group.items.map((item, index) => {
+                            const extraDays = Number(item.extraDays) || 0
+                            const pct = Number(item.discountPercent) || 0
+                            return (
+                              <tr key={item.id || index}>
+                                <td>{item.description}</td>
+                                <td className="text-right">{item.quantity}</td>
+                                <td className="text-right">{formatCurrency(item.unitPrice)}</td>
+                                <td className="text-right text-gray-400">
+                                  {extraDays > 0
+                                    ? `${extraDays} × ${formatCurrency(item.extraDayPrice)}`
+                                    : '—'}
+                                </td>
+                                <td className="text-right text-gray-400">
+                                  {pct > 0 ? formatPercent(pct) : '—'}
+                                </td>
+                                <td className="text-right font-medium text-green-400">
+                                  {formatCurrency(item.total)}
+                                </td>
+                              </tr>
+                            )
+                          })}
+                        </tbody>
+                      </Table>
+                    </div>
+                    {group.name && (
+                      <div className="flex justify-end gap-4 mt-2 text-sm">
+                        <span className="text-gray-400">Total {group.name}</span>
+                        <span className="font-semibold">
+                          {formatCurrency(
+                            group.items.reduce((acc, i) => acc + Number(i.total), 0)
+                          )}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                ))}
               </div>
 
               {/* Totals */}
@@ -189,7 +219,7 @@ export default function QuotationDetailPage({
                     </div>
                   )}
                   <div className="flex justify-between text-gray-400">
-                    <span>IVA</span>
+                    <span>IVA ({formatPercent(quotationData.taxRate ?? 19)})</span>
                     <span>+{formatCurrency(Number(quotationData.tax))}</span>
                   </div>
                   <div className="flex justify-between pt-2 border-t border-gray-700 text-lg font-semibold">
@@ -314,8 +344,10 @@ export default function QuotationDetailPage({
                   <div>
                     <p className="text-sm text-gray-400">Valida hasta</p>
                     <p className="font-medium">
-                      {format(new Date(quotationData.validUntil), 'dd MMMM yyyy', {
-                        locale: es,
+                      {formatDueDate(quotationData.validUntil, {
+                        day: '2-digit',
+                        month: 'long',
+                        year: 'numeric',
                       })}
                     </p>
                   </div>

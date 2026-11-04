@@ -1,26 +1,83 @@
 import { z } from 'zod'
 
-export const quotationItemSchema = z.object({
-  description: z.string().min(3, 'La descripción debe tener al menos 3 caracteres'),
-  quantity: z.number().min(1, 'La cantidad debe ser al menos 1'),
-  unitPrice: z.number().min(0, 'El precio unitario debe ser positivo'),
+// Los campos numéricos llegan como número (el formulario convierte '' en 0).
+const money = z.number({ error: 'Ingresa un valor' }).min(0, 'No puede ser negativo')
+
+export const quotationCategorySchema = z.object({
+  // Clave estable solo para el formulario: los ítems apuntan a ella, así que
+  // renombrar la categoría no los desengancha. En la BD se guarda el nombre.
+  key: z.string().min(1),
+  name: z.string().trim().max(80, 'Máximo 80 caracteres'),
 })
 
-export const quotationSchema = z.object({
-  title: z.string().min(3, 'El título debe tener al menos 3 caracteres'),
-  description: z.string().optional(),
-  clientId: z.string().min(1, 'Debes seleccionar un cliente'),
-  projectId: z.string().optional(),
-  status: z.enum(['DRAFT', 'SENT', 'ACCEPTED', 'REJECTED', 'EXPIRED']),
-  validUntil: z.string().min(1, 'Debes especificar la fecha de validez'),
-  discount: z.string().optional(),
-  tax: z.string().optional(),
-  notes: z.string().optional(),
-  terms: z.string().optional(),
-  items: z.array(quotationItemSchema).min(1, 'Debes agregar al menos un item'),
-})
+export const quotationItemSchema = z
+  .object({
+    categoryKey: z.string().min(1),
+    description: z.string().trim().min(3, 'La descripción debe tener al menos 3 caracteres'),
+    quantity: z.number({ error: 'Ingresa la cantidad' }).int('Debe ser un número entero').min(1, 'La cantidad debe ser al menos 1'),
+    unitPrice: money,
+    extraDays: z.number({ error: 'Ingresa un número' }).int('Debe ser un número entero').min(0, 'No puede ser negativo'),
+    extraDayPrice: money,
+    hasDiscount: z.boolean(),
+    discountPercent: z.number({ error: 'Ingresa el %' }).min(0, 'Mínimo 0 %').max(100, 'Máximo 100 %'),
+  })
+  .refine((i) => i.extraDays === 0 || i.extraDayPrice > 0, {
+    message: 'Pon el valor de los días extra',
+    path: ['extraDayPrice'],
+  })
+
+export const quotationSchema = z
+  .object({
+    title: z.string().min(3, 'El título debe tener al menos 3 caracteres'),
+    description: z.string().optional(),
+    clientId: z.string().min(1, 'Debes seleccionar un cliente'),
+    projectId: z.string().optional(),
+    status: z.enum(['DRAFT', 'SENT', 'ACCEPTED', 'REJECTED', 'EXPIRED']),
+    validUntil: z.string().min(1, 'Debes especificar la fecha de validez'),
+    discount: z.string().optional(),
+    tax: z.string().optional(),
+    notes: z.string().optional(),
+    terms: z.string().optional(),
+    categories: z.array(quotationCategorySchema).min(1, 'Debe haber al menos una categoría'),
+    items: z.array(quotationItemSchema).min(1, 'Debes agregar al menos un concepto'),
+  })
+  .superRefine((data, ctx) => {
+    const seen = new Map<string, number>()
+    data.categories.forEach((cat, index) => {
+      const name = cat.name.trim().toLowerCase()
+      if (!name) {
+        if (data.categories.length > 1) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'Ponle nombre a la categoría',
+            path: ['categories', index, 'name'],
+          })
+        }
+        return
+      }
+      if (seen.has(name)) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'Ya hay una categoría con ese nombre',
+          path: ['categories', index, 'name'],
+        })
+      }
+      seen.set(name, index)
+    })
+    const keys = new Set(data.categories.map((c) => c.key))
+    data.items.forEach((item, index) => {
+      if (!keys.has(item.categoryKey)) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'Categoría inexistente',
+          path: ['items', index, 'categoryKey'],
+        })
+      }
+    })
+  })
 
 export type QuotationItemFormData = z.infer<typeof quotationItemSchema>
+export type QuotationCategoryFormData = z.infer<typeof quotationCategorySchema>
 export type QuotationFormData = z.infer<typeof quotationSchema>
 
 export type QuotationStatus = 'DRAFT' | 'SENT' | 'ACCEPTED' | 'REJECTED' | 'EXPIRED'
@@ -29,8 +86,13 @@ export type QuotationItem = {
   id: string
   quotationId: string
   description: string
+  category: string | null
   quantity: number
   unitPrice: number
+  extraDays: number
+  extraDayPrice: number
+  discountPercent: number
+  subtotal: number
   total: number
   order: number
   createdAt: Date
@@ -49,6 +111,7 @@ export type Quotation = {
   validUntil: Date
   subtotal: number
   tax: number
+  taxRate: number
   discount: number
   total: number
   notes: string | null

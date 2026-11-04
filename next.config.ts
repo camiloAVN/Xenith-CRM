@@ -61,6 +61,12 @@ const nextConfig: NextConfig = {
     ];
   },
 
+  // El PDF de cotizaciones lee fuentes y logo del disco: hay que subirlos
+  // con la función, o en Vercel no existen.
+  outputFileTracingIncludes: {
+    '/api/quotations/[id]/pdf': ['./lib/pdf/assets/**/*'],
+  },
+
   // Disable x-powered-by header
   poweredByHeader: false,
 

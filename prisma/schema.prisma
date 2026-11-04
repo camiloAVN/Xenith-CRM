@@ -308,10 +308,11 @@ model Quotation {
   createdBy       String
   status          QuotationStatus @default(DRAFT)
   validUntil      DateTime
-  subtotal        Decimal         @db.Decimal(10, 2)
-  tax             Decimal         @db.Decimal(10, 2)
-  discount        Decimal         @default(0) @db.Decimal(10, 2)
-  total           Decimal         @db.Decimal(10, 2)
+  subtotal        Decimal         @db.Decimal(14, 2) // suma de los totales de los ítems (ya con su descuento)
+  tax             Decimal         @db.Decimal(14, 2)
+  taxRate         Decimal         @default(19) @db.Decimal(5, 2) // % de IVA aplicado
+  discount        Decimal         @default(0) @db.Decimal(14, 2) // descuento general, en pesos
+  total           Decimal         @db.Decimal(14, 2)
   notes           String?         @db.Text
   terms           String?         @db.Text
   createdAt       DateTime        @default(now())
@@ -334,9 +335,18 @@ model QuotationItem {
   id          String   @id @default(cuid())
   quotationId String
   description String
+  // Categoría con la que se agrupa en el PDF ("Producción", "Personal"…).
+  // Nulo = sin categoría. El orden de las categorías sale del `order` de sus ítems.
+  category    String?
   quantity    Int
-  unitPrice   Decimal  @db.Decimal(10, 2)
-  total       Decimal  @db.Decimal(10, 2)
+  unitPrice   Decimal  @db.Decimal(14, 2) // valor del día inicial (o valor unitario)
+  extraDays   Int      @default(0)
+  extraDayPrice   Decimal @default(0) @db.Decimal(14, 2) // valor de cada día adicional
+  discountPercent Decimal @default(0) @db.Decimal(5, 2)  // 0 = sin descuento
+  // subtotal = cantidad × (unitPrice + extraDays × extraDayPrice)
+  // total    = subtotal − discountPercent %
+  subtotal    Decimal  @default(0) @db.Decimal(14, 2)
+  total       Decimal  @db.Decimal(14, 2)
   order       Int      @default(0)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt

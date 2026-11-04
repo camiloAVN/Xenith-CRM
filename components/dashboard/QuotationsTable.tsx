@@ -3,10 +3,10 @@
 import Link from 'next/link'
 import { Quotation, statusLabels, statusColors } from '@/lib/validations/quotation'
 import { Table } from '@/components/ui/Table'
+import { formatCOP } from '@/lib/quotation/calc'
+import { formatDueDate } from '@/lib/utils/due-date'
 import { Button } from '@/components/ui/Button'
 import { Eye, Edit, Trash2, Download } from 'lucide-react'
-import { format } from 'date-fns'
-import { es } from 'date-fns/locale'
 
 interface QuotationsTableProps {
   quotations: Quotation[]
@@ -14,12 +14,7 @@ interface QuotationsTableProps {
   onDownloadPdf: (id: string, quotationNumber: string) => void
 }
 
-function formatCurrency(amount: number): string {
-  return new Intl.NumberFormat('es-MX', {
-    style: 'currency',
-    currency: 'MXN',
-  }).format(amount)
-}
+const formatCurrency = (amount: number | string) => formatCOP(amount)
 
 export function QuotationsTable({ quotations, onDelete, onDownloadPdf }: QuotationsTableProps) {
   if (quotations.length === 0) {
@@ -75,9 +70,7 @@ export function QuotationsTable({ quotations, onDelete, onDownloadPdf }: Quotati
                 </span>
               </td>
               <td>
-                {format(new Date(quotation.validUntil), 'dd MMM yyyy', {
-                  locale: es,
-                })}
+                {formatDueDate(quotation.validUntil, { day: '2-digit', month: 'short', year: 'numeric' })}
               </td>
               <td>
                 <div className="flex items-center gap-1">
