@@ -125,6 +125,16 @@ html:has(.xs) { scroll-behavior: smooth; }
 .xs-panel::before { content: ""; position: absolute; inset: 1px; background: var(--surface); clip-path: var(--cut-shape); }
 .xs-panel > * { position: relative; z-index: 1; }
 
+/* ---------- Texto legal (/privacidad) ---------- */
+.xs-legal { max-width: 820px; padding: clamp(24px, 4vw, 48px); color: var(--text-dim); line-height: 1.7; }
+.xs-legal h2 { margin: 32px 0 10px; font-family: var(--font-display); font-size: 1.15rem; color: var(--text); }
+.xs-legal h2:first-child { margin-top: 0; }
+.xs-legal p, .xs-legal ul { margin: 0 0 12px; }
+.xs-legal ul { padding-left: 20px; list-style: disc; }
+.xs-legal li { margin-bottom: 6px; }
+.xs-legal strong { color: var(--text); }
+.xs-legal a { color: var(--blue-bright); text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
+
 /* Spotlight Card (21st.dev · jahed): borde y relleno siguen al puntero */
 .xs-panel[data-spot] { transition: transform .3s var(--ease); }
 .xs-panel[data-spot]::after {

@@ -38,7 +38,7 @@ export function SiteFooter() {
         </div>
         <div className="xs-footer__bottom">
           <span>© {new Date().getFullYear()} Xenith. Todos los derechos reservados.</span>
-          <span>Bogotá · Colombia</span>
+          <span>Bogotá · Colombia · <Link href="/privacidad">Privacidad</Link></span>
         </div>
       </div>
     </footer>
