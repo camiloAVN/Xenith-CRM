@@ -1,0 +1,53 @@
+{
+  "name": "Reto · Correo",
+  "nodes": [
+    {
+      "parameters": {
+        "mailbox": "INBOX",
+        "postProcessAction": "nothing",
+        "format": "simple",
+        "downloadAttachments": false,
+        "options": { "customEmailConfig": "[\"ALL\"]", "trackLastMessageId": true, "forceReconnect": 60 }
+      },
+      "id": "a1b2c3d4-0010-4000-8000-000000000001",
+      "name": "Correo nuevo",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2.2,
+      "position": [0, 0],
+      "credentials": { "imap": { "id": "__IMAP_CRED_ID__", "name": "Correo Xenith" } }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select fn_correo_entrante($1::jsonb) as acts",
+        "options": {
+          "queryReplacement": "={{ [ { from: $json.from, subject: $json.subject, date: $json.date, textPlain: String($json.textPlain || '').slice(0, 4000), textHtml: $json.textPlain ? '' : String($json.textHtml || '').slice(0, 12000), metadata: { 'message-id': ($json.metadata || {})['message-id'], 'list-unsubscribe': ($json.metadata || {})['list-unsubscribe'] } } ] }}"
+        }
+      },
+      "id": "a1b2c3d4-0010-4000-8000-000000000002",
+      "name": "Registrar",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [240, 0],
+      "credentials": { "postgres": { "id": "__PG_ID__", "name": "Postgres Reto" } }
+    },
+    {
+      "parameters": {
+        "source": "database",
+        "workflowId": { "__rl": true, "value": "__SUB_ID__", "mode": "id" },
+        "mode": "once",
+        "options": { "waitForSubWorkflow": true }
+      },
+      "id": "a1b2c3d4-0010-4000-8000-000000000003",
+      "name": "Ejecutar acciones",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [480, 0]
+    }
+  ],
+  "connections": {
+    "Correo nuevo": { "main": [[{ "node": "Registrar", "type": "main", "index": 0 }]] },
+    "Registrar": { "main": [[{ "node": "Ejecutar acciones", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "callerPolicy": "workflowsFromSameOwner" }
+}

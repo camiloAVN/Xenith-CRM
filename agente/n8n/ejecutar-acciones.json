@@ -45,8 +45,8 @@
       ],
       "parameters": {
         "mode": "expression",
-        "numberOutputs": 5,
-        "output": "={{ ({ __agente: 0, __tareas: 1, __voz: 2, __tts: 2, __consumo: 3 })[$json.metodo] ?? 4 }}",
+        "numberOutputs": 6,
+        "output": "={{ ({ __agente: 0, __tareas: 1, __voz: 2, __tts: 2, __consumo: 3, __agenda: 4 })[$json.metodo] ?? 5 }}",
         "options": {}
       }
     },
@@ -156,6 +156,28 @@
         "jsonBody": "={{ JSON.stringify($json.params) }}",
         "options": {}
       }
+    },
+    {
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "__AGENDA_ID__",
+          "mode": "id"
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      },
+      "id": "a1b2c3d4-0001-4000-8000-000000000009",
+      "name": "Agenda",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        760,
+        1000
+      ]
     }
   ],
   "connections": {
@@ -207,6 +229,13 @@
         [
           {
             "node": "Consumo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Agenda",
             "type": "main",
             "index": 0
           }

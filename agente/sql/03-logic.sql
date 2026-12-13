@@ -10,10 +10,34 @@ alter table evidencias add column if not exists aviso_borrador_en timestamptz;
 -- hacer nada al respecto.
 alter table recordatorios add column if not exists anticipo_min int not null default 15;
 
+-- Recordatorios que se repiten. Al marcar ✅ Hecho (o si se deja pasar un
+-- ciclo entero) el mismo recordatorio salta a la siguiente vez.
+alter table recordatorios add column if not exists repetir text
+  check (repetir in ('diario', 'laborables', 'semanal', 'mensual', 'anual'));
+
+-- Desde el 12-dic-2026 el reto lo sigue UNA sola persona y solo por privado.
+-- Los demás usan el bot para recordatorios y tareas de Xenith; el grupo se cerró.
+insert into config (clave, valor, descripcion) values
+  ('reto_participante', '"camilo"', 'Slug de la única persona que sigue en el reto'),
+  ('reto_aviso_hora', '19', 'Hora (Bogotá) del único aviso diario del reto, si ese día no subió nada')
+on conflict (clave) do nothing;
+
+-- Fuera del reto: las metas colectivas y las personales de quien se bajó.
+-- Las grupales "individuales" (dominadas, salsa, comunicación) siguen.
+update metas set activa = false
+ where activa
+   and (alcance = 'GRUPAL_COLECTIVA'
+        or (alcance = 'PERSONAL' and participante_id is distinct from
+            (select p.id from participantes p join config c on c.clave = 'reto_participante'
+              where p.slug = c.valor #>> '{}')));
+
 -- ------------------------------------------------------------ utilidades
 
 create or replace function fn_cfg_txt(k text) returns text
 language sql stable as $$ select valor #>> '{}' from config where clave = k $$;
+
+create or replace function fn_reto_id() returns int
+language sql stable as $$ select id from participantes where slug = fn_cfg_txt('reto_participante') $$;
 
 -- null entra, null sale: así los coalesce(' · ' || fn_html(x), '') funcionan
 create or replace function fn_html(t text) returns text
@@ -89,6 +113,40 @@ begin
   return ts;
 end $$;
 
+-- Siguiente vez de un recordatorio que se repite (calculado en hora Bogotá)
+create or replace function fn_siguiente_ocurrencia(ts timestamptz, regla text) returns timestamptz
+language plpgsql stable as $$
+declare
+  l timestamp := (ts at time zone 'America/Bogota') + case regla
+    when 'semanal' then interval '7 days' when 'mensual' then interval '1 month'
+    when 'anual' then interval '1 year' else interval '1 day' end;
+begin
+  if regla = 'laborables' then
+    while extract(isodow from l) > 5 loop l := l + interval '1 day'; end loop;
+  end if;
+  return l at time zone 'America/Bogota';
+end $$;
+
+-- La primera vez que todavía no ha pasado
+create or replace function fn_proxima_vez(ts timestamptz, regla text) returns timestamptz
+language plpgsql stable as $$
+begin
+  loop
+    ts := fn_siguiente_ocurrencia(ts, regla);
+    exit when ts > now();
+  end loop;
+  return ts;
+end $$;
+
+create or replace function fn_repetir_texto(regla text, ts timestamptz) returns text
+language sql stable as $$
+  select case regla
+    when 'diario' then 'todos los días' when 'laborables' then 'de lunes a viernes'
+    when 'semanal' then 'cada ' || (array['domingo','lunes','martes','miércoles','jueves','viernes','sábado'])
+                                   [extract(dow from ts at time zone 'America/Bogota')::int + 1]
+    when 'mensual' then 'cada mes' when 'anual' then 'cada año' end
+$$;
+
 -- ------------------------------------------------------------ acciones de Telegram
 
 create or replace function fn_accion(metodo text, params jsonb) returns jsonb
@@ -120,22 +178,31 @@ language sql immutable as $$ select jsonb_build_object('text', texto, 'callback_
 
 -- ------------------------------------------------------------ textos
 
-create or replace function fn_texto_ayuda() returns text
-language sql immutable as $$
-  select E'🤖 <b>Bot del reto Xenith</b>\n\n'
-      || E'📸 Sube una foto o video al grupo y te pregunto a qué meta corresponde. '
-      || E'Basta con que uno de los otros dos la apruebe (+5 pts). Si nadie vota en 48 h, se aprueba sola (+2 pts).\n\n'
-      || E'/metas — tus metas y tu avance\n'
-      || E'/avance — cómo va cada uno\n'
-      || E'/puntos — tabla de puntos\n'
-      || E'/soy — registrarte\n'
-      || E'/activar — activar este grupo para el reto (una sola vez)\n\n'
-      || E'💬 <b>Por privado</b> (abre el chat con el bot y dale Iniciar)\n'
-      || E'Escríbeme normal: «recuérdame mañana a las 8 llamar al banco».\n'
+-- La ayuda depende de quién la pide: solo quien sigue en el reto ve esa parte.
+drop function if exists fn_texto_ayuda();
+create or replace function fn_texto_ayuda(pid int default null) returns text
+language sql stable as $$
+  select E'🤖 <b>Yarvinson</b>\n\n'
+      || E'Escríbeme normal (o mándame una nota de voz): «recuérdame mañana a las 8 llamar al banco».\n\n'
       || E'/tareas — tus pendientes en Xenith\n'
       || E'/equipo — cómo va cada uno con lo suyo\n'
       || E'/recordatorios — tus recordatorios\n'
       || E'/uso — consumo de IA, voz y servidor'
+      || case when pid is not null and pid = fn_asistente_id() then
+           E'\n\n🗂 <b>Tu secretaria</b> (háblame normal)\n'
+        || E'📅 «agéndame reunión el jueves a las 3» · «¿qué tengo mañana?»\n'
+        || E'⏰ «recuérdame todos los lunes a las 9 revisar el sprint»\n'
+        || E'📝 «anota que…» · «pendiente: enviar contrato» · «¿qué pendientes tengo?»\n'
+        || E'💸 «gasté 30 mil en almuerzo» · /gastos — tu año mes a mes\n'
+        || E'🎂 «¿qué cumpleaños vienen?»\n'
+        || E'📧 Te aviso los correos importantes de tu correo de Xenith\n'
+        || E'☀️ Resumen del día a las 7 am'
+         else '' end
+      || case when pid is not null and pid = fn_reto_id() then
+           E'\n\n🎯 <b>Tu reto</b>\n'
+        || E'📸 Mándame una foto o video, me dices a qué meta va y queda registrada.\n'
+        || E'/metas — tu avance'
+         else '' end
 $$;
 
 create or replace function fn_texto_puntos() returns text
@@ -157,49 +224,19 @@ returns text language sql immutable as $$
     else fn_num(coalesce(actual, 0)) || ' / ' || fn_num(objetivo) || coalesce(' ' || fn_html(unidad), '') end
 $$;
 
--- Con participante: detalle de sus metas. Sin él: resumen de todos.
+-- Detalle de las metas de una persona (sin ella: la que sigue en el reto).
 create or replace function fn_texto_avance(pid int) returns text
-language plpgsql stable as $$
-declare
-  t text;
-  ritmo numeric := fn_ritmo_pct();
-begin
-  if pid is not null then
-    select E'🎯 <b>Metas de ' || fn_html(fn_nombre(p)) || E'</b>\n<i>Ritmo esperado: ' || fn_num(ritmo) || E' %</i>\n\n'
-        || string_agg(fn_emoji(a.categoria) || ' ' || fn_html(a.titulo) || case when a.alcance <> 'PERSONAL' then ' 👥' else '' end
-             || E'\n' || fn_barra(a.progreso_pct) || ' ' || fn_num(a.progreso_pct) || ' % · '
-             || fn_detalle_avance(a.tipo, a.actual, a.objetivo, a.unidad, a.progreso_pct),
-             E'\n\n' order by (a.alcance <> 'PERSONAL'), a.meta_id)
-      into t
-      from participantes p
-      join v_avance a on a.participante_id = p.id or a.alcance = 'GRUPAL_COLECTIVA'
-     where p.id = pid
-     group by p.id;
-    return t;
-  end if;
-
-  select E'📈 <b>Avance del reto</b>\n<i>Ritmo esperado: ' || fn_num(ritmo) || E' %</i>\n\n'
-      || string_agg(
-           case when x.prom >= ritmo then '🟢 ' else '🔴 ' end
-           || '<b>' || fn_html(x.quien) || '</b> — ' || fn_num(x.prom) || ' % promedio · '
-           || x.cumplidas || '/' || x.total || ' metas cumplidas', E'\n' order by x.prom desc)
-    into t
-    from (select coalesce(p.apodo, split_part(p.nombre, ' ', 1)) as quien,
-                 round(avg(a.progreso_pct), 1) as prom,
-                 count(*) filter (where a.progreso_pct >= 100) as cumplidas,
-                 count(*) as total
-            from participantes p
-            join v_avance a on a.participante_id = p.id or a.alcance = 'GRUPAL_COLECTIVA'
-           group by p.id) x;
-
-  select t || E'\n\n👥 <b>Metas colectivas</b>\n' || string_agg(
-           fn_emoji(a.categoria) || ' ' || fn_html(a.titulo) || E'\n' || fn_barra(a.progreso_pct) || ' ' || fn_num(a.progreso_pct) || ' % · '
+language sql stable as $$
+  select E'🎯 <b>Metas de ' || fn_html(fn_nombre(p)) || E'</b>\n<i>Ritmo esperado: ' || fn_num(fn_ritmo_pct()) || E' %</i>\n\n'
+      || string_agg(fn_emoji(a.categoria) || ' ' || fn_html(a.titulo)
+           || E'\n' || fn_barra(a.progreso_pct) || ' ' || fn_num(a.progreso_pct) || ' % · '
            || fn_detalle_avance(a.tipo, a.actual, a.objetivo, a.unidad, a.progreso_pct),
-           E'\n' order by a.meta_id)
-    into t
-    from v_avance a where a.alcance = 'GRUPAL_COLECTIVA';
-  return t;
-end $$;
+           E'\n\n' order by (a.alcance <> 'PERSONAL'), a.meta_id)
+    from participantes p
+    join v_avance a on a.participante_id = p.id
+   where p.id = coalesce(pid, fn_reto_id())
+   group by p.id
+$$;
 
 -- ------------------------------------------------------------ evidencias
 
@@ -291,33 +328,31 @@ language sql stable as $$
    where e.id = eid
 $$;
 
--- La evidencia queda lista: el mensaje del bot se convierte en la tarjeta de votación
-create or replace function fn_a_votacion(eid int, chat bigint, msg bigint) returns jsonb
-language plpgsql as $$
-begin
-  update evidencias set estado = 'PENDIENTE', enviada_en = now(), mensaje_voto_id = msg where id = eid;
-  return jsonb_build_array(fn_edit(chat, msg,
-    fn_tarjeta(eid) || E'\n\n🗳 ¿La aprueban? Basta un voto. Si nadie vota en '
-      || fn_cfg_txt('horas_auto_aprobacion') || ' h se aprueba sola con ' || fn_cfg_txt('puntos_auto') || ' pts.',
-    jsonb_build_object('inline_keyboard', jsonb_build_array(jsonb_build_array(
-      fn_boton('✅ Aprobar', 'va:' || eid), fn_boton('❌ Rechazar', 'vr:' || eid))))));
-end $$;
-
--- Mensaje de celebración tras aprobar: puntos y avance de la meta
-create or replace function fn_texto_celebracion(eid int) returns text
+-- Cómo quedó la meta de una evidencia, en una línea con barra
+create or replace function fn_avance_meta(eid int) returns text
 language sql stable as $$
-  select '🔥 ' || fn_mencion(p) || ' suma <b>+' || fn_num(e.puntos) || '</b> pts (total: '
-      || fn_num(vp.puntos) || ')'
-      || coalesce(E'\n' || fn_emoji(m.categoria) || ' ' || fn_html(m.titulo) || ': '
-           || fn_barra(a.progreso_pct) || ' ' || fn_num(a.progreso_pct) || ' %', '')
+  select fn_emoji(m.categoria) || ' ' || fn_html(m.titulo) || ': '
+      || fn_barra(a.progreso_pct) || ' ' || fn_num(a.progreso_pct) || ' %'
     from evidencias e
-    join participantes p on p.id = e.participante_id
     join metas m on m.id = e.meta_id
-    join v_puntos vp on vp.participante_id = p.id
-    left join v_avance a on a.meta_id = m.id
-         and (a.participante_id = p.id or (a.participante_id is null and m.alcance = 'GRUPAL_COLECTIVA'))
+    join v_avance a on a.meta_id = m.id and a.participante_id = e.participante_id
    where e.id = eid
 $$;
+
+-- Sin compañeros no hay quién vote: la evidencia queda aprobada al terminar
+-- los pasos y el mensaje del bot se convierte en la tarjeta final.
+drop function if exists fn_a_votacion(int, bigint, bigint);
+drop function if exists fn_texto_celebracion(int);
+create or replace function fn_registrar_evidencia(eid int, chat bigint, msg bigint) returns jsonb
+language plpgsql as $$
+begin
+  update evidencias
+     set estado = 'APROBADA', puntos = fn_cfg_txt('puntos_aprobada')::numeric,
+         enviada_en = now(), resuelta_en = now(), mensaje_voto_id = msg
+   where id = eid;
+  return jsonb_build_array(fn_edit(chat, msg,
+    fn_tarjeta(eid) || E'\n\n✅ Registrada' || coalesce(E'\n' || fn_avance_meta(eid), '')));
+end $$;
 
 -- ------------------------------------------------------------ recordatorios
 
@@ -325,9 +360,10 @@ $$;
 -- La firma cambio (se agrego `anticipo`): sin el drop, `create or replace`
 -- deja la version vieja conviviendo y toda llamada queda ambigua.
 drop function if exists fn_crear_recordatorio(bigint, text, text, timestamptz);
+drop function if exists fn_crear_recordatorio(bigint, text, text, timestamptz, int);
 
 create or replace function fn_crear_recordatorio(
-  creador_tg bigint, para text, texto text, cuando timestamptz, anticipo int default null)
+  creador_tg bigint, para text, texto text, cuando timestamptz, anticipo int default null, repite text default null)
 returns jsonb language plpgsql as $$
 declare
   yo participantes;
@@ -350,9 +386,9 @@ begin
   -- "es en 5 minutos" que un recordatorio que nunca alcanzó a avisar.
   primer_aviso := greatest(cuando - make_interval(mins => anticipo_real), now());
 
-  insert into recordatorios (creado_por, para, texto, vence_en, intervalo_min, anticipo_min, proximo_aviso)
+  insert into recordatorios (creado_por, para, texto, vence_en, intervalo_min, anticipo_min, proximo_aviso, repetir)
   values (yo.id, destino.id, texto, cuando, fn_cfg_txt('recordatorio_intervalo_min')::int,
-          anticipo_real, primer_aviso)
+          anticipo_real, primer_aviso, nullif(repite, 'nunca'))
   returning * into r;
   return jsonb_build_object('ok', true, 'id', r.id, 'para', fn_nombre(destino),
     'anticipo_min', anticipo_real,
@@ -390,7 +426,7 @@ begin
       return jsonb_build_array(fn_answer(cq_id, 'Esa persona ya está registrada.', true));
     end if;
     return jsonb_build_array(
-      fn_edit(chat, msg, '✅ ' || fn_mencion(otro) || E' quedó registrado.\n\n' || fn_texto_ayuda()),
+      fn_edit(chat, msg, '✅ ' || fn_mencion(otro) || E' quedó registrado.\n\n' || fn_texto_ayuda(otro.id)),
       fn_answer(cq_id, 'Registrado'));
   end if;
 
@@ -398,13 +434,22 @@ begin
     return jsonb_build_array(fn_answer(cq_id, 'Primero regístrate con /soy', true));
   end if;
 
-  -- Recordatorio cumplido
+  -- Recordatorio cumplido. Si se repite, salta a la siguiente vez.
   if accion = 'rh' then
-    update recordatorios set estado = 'HECHO', hecho_en = now()
+    update recordatorios
+       set estado = case when repetir is null then 'HECHO' else estado end,
+           hecho_en = now(),
+           vence_en = case when repetir is null then vence_en else fn_proxima_vez(vence_en, repetir) end,
+           avisos_enviados = case when repetir is null then avisos_enviados else 0 end,
+           proximo_aviso = case when repetir is null then proximo_aviso
+                                else greatest(fn_proxima_vez(vence_en, repetir) - make_interval(mins => anticipo_min), now()) end
      where id = partes[2]::int and para = yo.id and estado = 'PENDIENTE'
      returning * into r;
     if r.id is null then return jsonb_build_array(fn_answer(cq_id, 'Ese recordatorio ya estaba cerrado.')); end if;
-    acts := jsonb_build_array(fn_edit(chat, msg, E'✅ <s>' || fn_html(r.texto) || '</s>'), fn_answer(cq_id, '¡Hecho!'));
+    acts := jsonb_build_array(fn_edit(chat, msg, E'✅ <s>' || fn_html(r.texto) || '</s>'
+      || case when r.repetir is not null then E'
+🔁 Próxima: ' || fn_fecha_corta(r.vence_en) else '' end),
+      fn_answer(cq_id, '¡Hecho!'));
     if r.creado_por <> r.para then
       select * into otro from participantes where id = r.creado_por;
       if otro.telegram_user_id is not null then
@@ -414,41 +459,21 @@ begin
     return acts;
   end if;
 
+  -- Botones de votación de tarjetas viejas del grupo: ya no hay votos.
+  if accion in ('va', 'vr') then
+    return jsonb_build_array(fn_answer(cq_id, 'El reto ya no tiene votaciones.'));
+  end if;
+
   select * into e from evidencias where id = partes[2]::int;
   if e.id is null then return jsonb_build_array(fn_answer(cq_id, 'Esa evidencia ya no existe.')); end if;
   select * into otro from participantes where id = e.participante_id;
-
-  -- Votos
-  if accion in ('va', 'vr') then
-    if e.participante_id = yo.id then
-      return jsonb_build_array(fn_answer(cq_id, 'No puedes votar tu propia evidencia 😏', true));
-    end if;
-    if e.estado <> 'PENDIENTE' then
-      return jsonb_build_array(fn_answer(cq_id, 'Esta evidencia ya fue resuelta.'));
-    end if;
-    insert into votos_evidencia (evidencia_id, votante_id, aprueba) values (e.id, yo.id, accion = 'va')
-    on conflict do nothing;
-    update evidencias
-       set estado = case when accion = 'va' then 'APROBADA' else 'RECHAZADA' end::evidencia_estado,
-           puntos = case when accion = 'va' then fn_cfg_txt('puntos_aprobada')::numeric else 0 end,
-           resuelta_en = now(), mensaje_voto_id = msg
-     where id = e.id;
-    acts := jsonb_build_array(fn_edit(chat, msg, fn_tarjeta(e.id) || E'\n\n'
-      || case when accion = 'va'
-           then '✅ Aprobada por ' || fn_html(fn_nombre(yo)) || ' · +' || fn_cfg_txt('puntos_aprobada') || ' pts'
-           else '❌ Rechazada por ' || fn_html(fn_nombre(yo)) end));
-    if accion = 'va' then
-      acts := acts || fn_send(chat, fn_texto_celebracion(e.id), null, msg);
-    end if;
-    return acts || fn_answer(cq_id, 'Voto registrado');
-  end if;
 
   -- Pasos del dueño de la evidencia
   if e.participante_id <> yo.id then
     return jsonb_build_array(fn_answer(cq_id, 'Esta evidencia es de ' || fn_nombre(otro) || '.'));
   end if;
   if e.estado <> 'BORRADOR' then
-    return jsonb_build_array(fn_answer(cq_id, 'Esta evidencia ya está en votación.'));
+    return jsonb_build_array(fn_answer(cq_id, 'Esta evidencia ya quedó registrada.'));
   end if;
 
   if accion = 'em' then
@@ -470,7 +495,7 @@ begin
     acts := jsonb_build_array(fn_edit(chat, msg, paso ->> 'texto', paso -> 'teclado'));
   elsif accion = 'eq' then
     update evidencias set cantidad = case when partes[3] = 'c' then null else partes[3]::numeric end where id = e.id;
-    acts := fn_a_votacion(e.id, chat, msg);
+    acts := fn_registrar_evidencia(e.id, chat, msg);
   elsif accion = 'er' then
     acts := jsonb_build_array(fn_edit(chat, msg,
       E'✏️ <b>Responde a este mensaje</b> con la cantidad.\n<i>#E' || e.id || '</i>',
@@ -491,22 +516,18 @@ create or replace function fn_mensaje(msg jsonb, yo participantes) returns jsonb
 language plpgsql as $$
 declare
   chat bigint := (msg -> 'chat' ->> 'id')::bigint;
-  es_grupo boolean := (msg -> 'chat' ->> 'type') in ('group', 'supergroup');
   msg_id bigint := (msg ->> 'message_id')::bigint;
   texto text := coalesce(msg ->> 'text', '');
   cmd text;
-  grupo bigint := fn_cfg_txt('grupo_chat_id')::bigint;
+  en_reto boolean := yo.id is not null and yo.id = fn_reto_id();
   archivo text;
   eid int;
   e evidencias;
   n numeric;
-  acts jsonb;
 begin
-  -- El grupo pasó a supergrupo: Telegram le cambia el id
-  if msg ? 'migrate_to_chat_id' then
-    update config set valor = to_jsonb((msg ->> 'migrate_to_chat_id')::bigint)
-     where clave = 'grupo_chat_id' and valor #>> '{}' = chat::text;
-    return '[]'::jsonb;
+  -- Desde el 12-dic-2026 el bot solo vive por privado: si lo meten a un grupo, se sale.
+  if coalesce(msg -> 'chat' ->> 'type', '') <> 'private' then
+    return jsonb_build_array(fn_accion('leaveChat', jsonb_build_object('chat_id', chat)));
   end if;
 
   if texto like '/%' then
@@ -521,55 +542,44 @@ begin
 
   -- Desconocido: que diga quién es
   if yo.id is null then
-    if cmd in ('/start', '/soy') or not es_grupo or archivo is not null then
-      if not exists (select 1 from participantes where telegram_user_id is null) then
-        return jsonb_build_array(fn_send(chat, 'No te reconozco y ya están registrados todos los participantes del reto.', null, msg_id));
-      end if;
-      return jsonb_build_array(fn_send(chat, '👋 ¡Hola! Antes de empezar, ¿quién eres?',
-        (select jsonb_build_object('inline_keyboard',
-                  jsonb_agg(jsonb_build_array(fn_boton(fn_nombre(p), 'id:' || p.id)) order by p.id))
-           from participantes p where p.telegram_user_id is null),
-        msg_id));
+    if not exists (select 1 from participantes where telegram_user_id is null) then
+      return jsonb_build_array(fn_send(chat, 'No te reconozco. Este bot es solo para el equipo de Xenith.', null, msg_id));
     end if;
-    return '[]'::jsonb;
+    return jsonb_build_array(fn_send(chat, '👋 ¡Hola! Antes de empezar, ¿quién eres?',
+      (select jsonb_build_object('inline_keyboard',
+                jsonb_agg(jsonb_build_array(fn_boton(fn_nombre(p), 'id:' || p.id)) order by p.id))
+         from participantes p where p.telegram_user_id is null),
+      msg_id));
   end if;
 
-  if cmd = '/activar' then
-    if not es_grupo then return jsonb_build_array(fn_send(chat, 'Usa /activar dentro del grupo del reto.')); end if;
-    update config set valor = to_jsonb(chat) where clave = 'grupo_chat_id';
-    return jsonb_build_array(fn_send(chat, E'✅ Grupo activado para el reto.\n\n' || fn_texto_ayuda()));
-  end if;
-  if cmd in ('/start', '/ayuda', '/help', '/soy') then return jsonb_build_array(fn_send(chat, fn_texto_ayuda())); end if;
-  if cmd = '/puntos' then return jsonb_build_array(fn_send(chat, fn_texto_puntos())); end if;
-  if cmd = '/metas' then return jsonb_build_array(fn_send(chat, fn_texto_avance(yo.id))); end if;
-  if cmd = '/avance' then return jsonb_build_array(fn_send(chat, fn_texto_avance(null))); end if;
+  if cmd in ('/start', '/ayuda', '/help', '/soy') then return jsonb_build_array(fn_send(chat, fn_texto_ayuda(yo.id))); end if;
 
-  -- Lo personal siempre sale por privado, aunque lo pidan en el grupo
-  if cmd in ('/tareas', '/equipo', '/recordatorios', '/uso') then
-    acts := case when es_grupo
-      then jsonb_build_array(fn_send(chat, '📬 Te respondí por privado.', null, msg_id))
-      else '[]'::jsonb end;
-    if cmd = '/equipo' then
-      return acts || fn_accion('__tareas', jsonb_build_object('chat_id', yo.telegram_user_id, 'modo', 'equipo'));
-    elsif cmd = '/tareas' then
-      if yo.xenith_email is null then
-        return acts || fn_send(yo.telegram_user_id, 'Tu usuario del bot no está enlazado con Xenith todavía.');
-      end if;
-      return acts || fn_accion('__tareas', jsonb_build_object('chat_id', yo.telegram_user_id, 'email', yo.xenith_email));
-    elsif cmd = '/recordatorios' then
-      return acts || fn_send(yo.telegram_user_id, fn_texto_recordatorios(yo.id));
-    else
-      return acts || fn_accion('__consumo', jsonb_build_object('chat_id', yo.telegram_user_id, 'participante_id', yo.id));
+  if cmd in ('/metas', '/avance', '/puntos') then
+    if not en_reto then
+      return jsonb_build_array(fn_send(chat, 'El reto ya no corre para ti. Sigo con tus recordatorios y tus tareas de Xenith.'));
     end if;
+    return jsonb_build_array(fn_send(chat, fn_texto_avance(yo.id)));
   end if;
 
-  -- Evidencia
+  if cmd = '/equipo' then
+    return jsonb_build_array(fn_accion('__tareas', jsonb_build_object('chat_id', chat, 'modo', 'equipo')));
+  elsif cmd = '/tareas' then
+    if yo.xenith_email is null then
+      return jsonb_build_array(fn_send(chat, 'Tu usuario del bot no está enlazado con Xenith todavía.'));
+    end if;
+    return jsonb_build_array(fn_accion('__tareas', jsonb_build_object('chat_id', chat, 'email', yo.xenith_email)));
+  elsif cmd = '/recordatorios' then
+    return jsonb_build_array(fn_send(chat, fn_texto_recordatorios(yo.id)));
+  elsif cmd = '/uso' then
+    return jsonb_build_array(fn_accion('__consumo', jsonb_build_object('chat_id', chat, 'participante_id', yo.id)));
+  elsif cmd = '/gastos' and yo.id = fn_asistente_id() then
+    return jsonb_build_array(fn_send(chat, fn_texto_gastos(yo.id, 'año')));
+  end if;
+
+  -- Evidencia (solo quien sigue en el reto)
   if archivo is not null then
-    if not es_grupo then
-      return jsonb_build_array(fn_send(chat, 'Envía tus evidencias en el grupo del reto para que los demás las voten 📸'));
-    end if;
-    if grupo is null or chat <> grupo then
-      return jsonb_build_array(fn_send(chat, 'Este grupo no está activado para el reto. Usa /activar.'));
+    if not en_reto then
+      return jsonb_build_array(fn_send(chat, 'Ya no guardo evidencias del reto para ti. Si es para un recordatorio o una tarea, escríbemelo.', null, msg_id));
     end if;
     insert into evidencias (participante_id, telegram_file_id, telegram_chat_id, telegram_message_id, nota)
     values (yo.id, archivo, chat, msg_id, nullif(trim(msg ->> 'caption'), ''))
@@ -588,15 +598,14 @@ begin
           return jsonb_build_array(fn_send(chat, 'No entendí la cifra. Escribe solo el número, por ejemplo 1500 o 18,5.', null, msg_id));
         end if;
         update evidencias set cantidad = n where id = eid;
-        return fn_a_votacion(eid, chat, (msg -> 'reply_to_message' ->> 'message_id')::bigint);
+        return fn_registrar_evidencia(eid, chat, (msg -> 'reply_to_message' ->> 'message_id')::bigint);
       end if;
     end if;
   end if;
 
-  -- Nota de voz por privado: la transcribe el workflow "Reto · Voz" y vuelve
-  -- por fn_voz_transcrita (05-voz.sql) como un mensaje normal marcado de voz.
-  -- En el grupo del reto también: ahí siempre contesta (una línea, citando la nota).
-  if msg ? 'voice' and (not es_grupo or chat = grupo) then
+  -- Nota de voz: la transcribe el workflow "Reto · Voz" y vuelve por
+  -- fn_voz_transcrita (05-voz.sql) como un mensaje normal marcado de voz.
+  if msg ? 'voice' then
     if coalesce(fn_cfg_txt('voz_activa'), 'false') <> 'true' then
       return jsonb_build_array(fn_send(chat, 'Por ahora solo leo texto, parcero. Escríbemelo.', null, msg_id));
     end if;
@@ -607,29 +616,14 @@ begin
     return jsonb_build_array(fn_accion('__voz', jsonb_build_object(
       'chat_id', chat, 'file_id', msg -> 'voice' ->> 'file_id', 'participante_id', yo.id,
       'segundos', (msg -> 'voice' ->> 'duration')::int, 'modelo', fn_cfg_txt('voz_stt_modelo'),
-      'modo', case when es_grupo then 'grupo' end, 'reply_to', msg_id)));
+      'reply_to', msg_id)));
   end if;
 
-  -- Conversación libre en privado: la atiende el agente de IA
-  if not es_grupo and cmd is null and texto <> '' then
+  -- Conversación libre: la atiende el agente de IA
+  if cmd is null and texto <> '' then
     return jsonb_build_array(fn_accion('__agente', jsonb_build_object(
       'chat_id', chat, 'texto', texto, 'participante', fn_nombre(yo), 'participante_id', yo.id,
       'telegram_user_id', yo.telegram_user_id)));
-  end if;
-
-  -- Vida en el grupo: el bot se mete de vez en cuando. Siempre contesta si lo
-  -- mencionan o si le responden a él; el resto del tiempo, solo a veces (ver
-  -- fn_grupo_puede_opinar: cooldown + tope diario + probabilidad).
-  if es_grupo and cmd is null and texto <> '' and archivo is null then
-    if texto ilike '%@xenith26_bot%'
-       or texto ~* '(^|\s)(bot|botito)(\s|,|\.|\?|!|$)'
-       or fn_invoca_yarvinson(texto)
-       or coalesce((msg -> 'reply_to_message' -> 'from' ->> 'is_bot')::boolean, false)
-       or fn_grupo_puede_opinar() then
-      return jsonb_build_array(fn_accion('__agente', jsonb_build_object(
-        'chat_id', chat, 'texto', texto, 'participante_id', yo.id,
-        'modo', 'grupo', 'reply_to', msg_id)));
-    end if;
   end if;
   return '[]'::jsonb;
 end $$;
@@ -651,41 +645,54 @@ end $$;
 
 -- ------------------------------------------------------------ tareas programadas
 
--- Cada 15 min: auto-aprobación, borradores olvidados y recordatorios
+-- Cada 15 min: salida del grupo, borradores olvidados y recordatorios
 create or replace function fn_tick() returns jsonb
 language plpgsql as $$
 declare
   acts jsonb := '[]'::jsonb;
-  grupo bigint := fn_cfg_txt('grupo_chat_id')::bigint;
+  grupo bigint := nullif(fn_cfg_txt('grupo_chat_id'), '')::bigint;
   e record;
   r record;
 begin
-  for e in
-    update evidencias
-       set estado = 'AUTO_APROBADA', puntos = fn_cfg_txt('puntos_auto')::numeric, resuelta_en = now()
-     where estado = 'PENDIENTE'
-       and enviada_en <= now() - make_interval(hours => fn_cfg_txt('horas_auto_aprobacion')::int)
-    returning id, telegram_chat_id, mensaje_voto_id
-  loop
+  -- El reto en grupo se acabó (12-dic-2026): si quedó un grupo registrado,
+  -- el bot se despide una vez y se sale.
+  if grupo is not null then
+    update config set valor = 'null'::jsonb where clave = 'grupo_chat_id';
     acts := acts
-      || fn_edit(e.telegram_chat_id, e.mensaje_voto_id, fn_tarjeta(e.id)
-           || E'\n\n⌛ Aprobada automáticamente: nadie votó · +' || fn_cfg_txt('puntos_auto') || ' pts')
-      || fn_send(e.telegram_chat_id, '⌛ La evidencia #' || e.id || ' se aprobó sola con '
-           || fn_cfg_txt('puntos_auto') || ' pts. ¡Voten a tiempo! 👀', null, e.mensaje_voto_id);
-  end loop;
+      || fn_send(grupo, '👋 Bueno, parceros: hasta aquí llegó el reto en grupo. '
+           || 'Sigo por privado con recordatorios y tareas de Xenith. ¡Chao pues!')
+      || fn_accion('leaveChat', jsonb_build_object('chat_id', grupo));
+  end if;
 
   -- Borrador sin terminar: un aviso a las 2 h, se descarta a las 48 h
   for e in
     update evidencias set aviso_borrador_en = now()
      where estado = 'BORRADOR' and aviso_borrador_en is null and creada_en <= now() - interval '2 hours'
-    returning id, participante_id, telegram_chat_id, telegram_message_id
+    returning id, telegram_chat_id, telegram_message_id
   loop
     acts := acts || fn_send(e.telegram_chat_id,
-      '⚠️ ' || (select fn_mencion(p) from participantes p where p.id = e.participante_id)
-      || ', te falta decir a qué meta corresponde esta evidencia. Si no, se descarta en 2 días.',
+      '⚠️ Te falta decirme a qué meta va esta evidencia. Si no, se descarta en 2 días.',
       null, e.telegram_message_id);
   end loop;
   delete from evidencias where estado = 'BORRADOR' and creada_en <= now() - interval '48 hours';
+
+  -- Recordatorio que se repite y nadie marcó: cuando ya toca avisar la
+  -- siguiente vez, la anterior se da por perdida y salta.
+  update recordatorios
+     set vence_en = fn_siguiente_ocurrencia(vence_en, repetir),
+         avisos_enviados = 0,
+         proximo_aviso = greatest(fn_siguiente_ocurrencia(vence_en, repetir) - make_interval(mins => anticipo_min), now())
+   where estado = 'PENDIENTE' and repetir is not null
+     and fn_siguiente_ocurrencia(vence_en, repetir) - make_interval(mins => anticipo_min) <= now();
+
+  -- Agenda del asistente: eventos que empiezan pronto (lo filtra fn_agenda_respuesta)
+  if fn_cfg_txt('agenda_activa') = 'true'
+     and extract(hour from now() at time zone 'America/Bogota') between 6 and 21 then
+    acts := acts || coalesce((select jsonb_build_array(fn_accion('__agenda', jsonb_build_object(
+      'accion', 'proximos', 'chat_id', p.telegram_user_id, 'participante_id', p.id,
+      'timeMin', fn_iso(now()), 'timeMax', fn_iso(now() + interval '45 minutes'))))
+      from participantes p where p.id = fn_asistente_id() and p.telegram_user_id is not null), '[]'::jsonb);
+  end if;
 
   -- Recordatorios personales (por privado)
   for r in
@@ -720,114 +727,92 @@ begin
   return acts;
 end $$;
 
--- 12, 15, 18 y 21 h: quién no ha subido evidencia hoy
+-- Corre cada hora (7–21 h) pero solo actúa a `reto_aviso_hora`: así la hora
+-- se cambia en `config` sin tocar n8n. Un solo mensaje al día, como máximo:
+--   · si hoy no ha subido nada, un reclamo (lo escribe la IA, con respaldo fijo);
+--   · los miércoles, además, la pregunta por su meta más abandonada.
 create or replace function fn_recordar_evidencias(hora int) returns jsonb
 language plpgsql as $$
 declare
-  grupo bigint := fn_cfg_txt('grupo_chat_id')::bigint;
-  faltan text;
-  listos text;
-  detalle text;
-  texto text;
-  acts jsonb := '[]'::jsonb;
-  s record;
+  p participantes;
+  hoy int;
+  ultima timestamptz;
+  dias_sin int;
+  miercoles boolean := extract(isodow from now() at time zone 'America/Bogota') = 3;
+  meta_titulo text;
+  meta_ult timestamptz;
+  pregunta text;
+  respaldo text;
 begin
-  if grupo is null or now() < fn_cfg_txt('reto_inicio')::timestamptz or now() > fn_cfg_txt('reto_fin')::timestamptz then
-    return acts;
+  select * into p from participantes where id = fn_reto_id();
+  if p.telegram_user_id is null or hora <> fn_cfg_txt('reto_aviso_hora')::int
+     or now() < fn_cfg_txt('reto_inicio')::timestamptz or now() > fn_cfg_txt('reto_fin')::timestamptz then
+    return '[]'::jsonb;
   end if;
 
-  select string_agg(fn_mencion(p), ', ' order by p.id) filter (where h.evidencias_hoy = 0),
-         string_agg(fn_html(fn_nombre(p)) || ' (' || h.evidencias_hoy || ')', ', ' order by h.evidencias_hoy desc) filter (where h.evidencias_hoy > 0)
-    into faltan, listos
-    from v_evidencias_hoy h join participantes p on p.id = h.participante_id
-   where p.telegram_user_id is not null;
+  select evidencias_hoy into hoy from v_evidencias_hoy where participante_id = p.id;
+  select max(creada_en) into ultima from evidencias where participante_id = p.id and estado <> 'RECHAZADA';
+  dias_sin := (now() at time zone 'America/Bogota')::date - (ultima at time zone 'America/Bogota')::date;
 
-  -- Quién lleva cuántos días sin subir nada: es la munición de la arenga.
-  select string_agg(
-           fn_nombre(p) || ' (' ||
-           case when u.ultima is null then 'nunca ha subido nada'
-                when (now()::date - u.ultima::date) = 0 then 'subió hoy'
-                when (now()::date - u.ultima::date) = 1 then 'ayer'
-                else (now()::date - u.ultima::date) || ' días sin subir' end || ')',
-           ', ' order by p.id)
-    into detalle
-    from participantes p
-    left join lateral (select max(e.creada_en) as ultima from evidencias e
-                        where e.participante_id = p.id and e.estado <> 'RECHAZADA') u on true
-   where p.telegram_user_id is not null;
-
-  if faltan is null then
-    if hora >= 21 then acts := acts || fn_send(grupo, '🏆 Hoy todos subieron evidencia. Bien ahí, por una vez.'); end if;
-  else
-    -- Texto de respaldo: si la IA no está disponible (sin API key, tope de
-    -- gasto, caída), el reclamo sale igual. Nunca se deja de joder.
-    texto := case
-      when hora < 15 then '☀️ Mediodía y todavía no veo evidencia de hoy de ' || faltan || '. ¿Qué hicieron hoy por sus metas? 📸'
-      when hora < 18 then '⏰ Ya son las 3. ' || faltan || ', una foto y listo.'
-      when hora < 21 then '🌆 ' || faltan || '… el día se acaba y sin evidencia. Los demás ya van sumando puntos 👀'
-      else '🌙 Última llamada, ' || faltan || '. Hoy todavía cuenta.' end
-      || coalesce(E'\n🔥 Hoy ya subieron: ' || listos, '');
-
-    -- La arenga la escribe la IA con el brief de abajo; SQL le pega las
-    -- menciones para que el tag de Telegram funcione sí o sí.
-    acts := acts || fn_accion('__agente', jsonb_build_object(
-      'chat_id', grupo,
-      'modo', 'arenga',
-      'menciones', faltan,
-      'fallback', texto,
-      'texto',
-        'Son las ' || hora || ':00 en Bogotá, día ' ||
-        greatest(1, (now()::date - fn_cfg_txt('reto_inicio')::timestamptz::date)) || ' del reto.' || E'\n' ||
-        'Hoy NO han subido evidencia: ' || regexp_replace(faltan, '<[^>]+>', '', 'g') || '.' || E'\n' ||
-        coalesce('Hoy sí subieron: ' || regexp_replace(listos, '<[^>]+>', '', 'g') || '.' || E'\n', '') ||
-        'Última evidencia de cada uno: ' || coalesce(detalle, 'sin datos') || '.' || E'\n' ||
-        'Escribe la arenga para los que faltan.'));
+  if miercoles then
+    select m.titulo,
+           (select max(e.creada_en) from evidencias e
+             where e.meta_id = m.id and e.participante_id = p.id and e.estado in ('APROBADA', 'AUTO_APROBADA')) as ult
+      into meta_titulo, meta_ult
+      from metas m
+     where m.activa and (m.participante_id = p.id or m.alcance = 'GRUPAL_INDIVIDUAL')
+     order by 2 nulls first, random()
+     limit 1;
+    pregunta := '🤔 ¿Cómo vas con <b>' || fn_html(meta_titulo) || '</b>? '
+      || case when meta_ult is null then 'Todavía no has subido nada de esa meta.'
+              else 'Tu última evidencia fue hace ' || extract(day from now() - meta_ult)::int || ' días.' end;
   end if;
 
-  -- Los miércoles al mediodía: preguntar por la meta más abandonada de cada uno
-  if hora = 12 and extract(isodow from now() at time zone 'America/Bogota') = 3 then
-    for s in
-      select distinct on (p.id) p.id, fn_mencion(p) as mencion, m.titulo,
-             (select max(e.creada_en) from evidencias e
-               where e.meta_id = m.id and e.participante_id = p.id and e.estado in ('APROBADA', 'AUTO_APROBADA')) as ultima
-        from participantes p
-        join metas m on m.activa and (m.participante_id = p.id or m.alcance = 'GRUPAL_INDIVIDUAL')
-       where p.telegram_user_id is not null
-       order by p.id, (select max(e.creada_en) from evidencias e
-                        where e.meta_id = m.id and e.participante_id = p.id and e.estado in ('APROBADA', 'AUTO_APROBADA')) nulls first, random()
-    loop
-      acts := acts || fn_send(grupo, '🤔 ' || s.mencion || ', ¿cómo vas con <b>' || fn_html(s.titulo) || '</b>? '
-        || case when s.ultima is null then 'Todavía no has subido nada de esa meta.'
-                else 'Tu última evidencia fue hace ' || extract(day from now() - s.ultima)::int || ' días.' end);
-    end loop;
+  if hoy > 0 then
+    return case when pregunta is null then '[]'::jsonb else jsonb_build_array(fn_send(p.telegram_user_id, pregunta)) end;
   end if;
-  return acts;
+
+  respaldo := '🌆 ' || fn_html(fn_nombre(p)) || ', hoy no has subido nada del reto. Una foto y listo 📸'
+    || coalesce(E'\n' || pregunta, '');
+
+  return jsonb_build_array(fn_accion('__agente', jsonb_build_object(
+    'chat_id', p.telegram_user_id,
+    'participante_id', p.id,
+    'modo', 'arenga',
+    'fallback', respaldo,
+    'texto',
+      'Son las ' || hora || ':00 en Bogotá, día ' ||
+      greatest(1, (now()::date - fn_cfg_txt('reto_inicio')::timestamptz::date)) || ' de 365 del reto.' || E'\n' ||
+      fn_nombre(p) || ' NO ha subido evidencia hoy. ' ||
+      case when ultima is null then 'Nunca ha subido nada.'
+           when dias_sin = 1 then 'Su última evidencia fue ayer.'
+           else 'Lleva ' || dias_sin || ' días sin subir nada.' end || E'\n' ||
+      coalesce('Pregúntale también cómo va con la meta "' || meta_titulo || '": '
+        || case when meta_ult is null then 'nunca ha subido nada de ella.'
+                else 'no la toca hace ' || extract(day from now() - meta_ult)::int || ' días.' end || E'\n', '') ||
+      'Escríbele el mensaje.')));
 end $$;
 
--- Domingo en la noche
+-- Domingo en la noche, por privado a quien sigue en el reto
 create or replace function fn_resumen_semanal() returns jsonb
 language plpgsql as $$
 declare
-  grupo bigint := fn_cfg_txt('grupo_chat_id')::bigint;
+  p participantes;
   semana int := floor(extract(epoch from now() - fn_cfg_txt('reto_inicio')::timestamptz) / 604800)::int + 1;
-  semanal text;
+  n int;
 begin
-  if grupo is null or now() < fn_cfg_txt('reto_inicio')::timestamptz then return '[]'::jsonb; end if;
+  select * into p from participantes where id = fn_reto_id();
+  if p.telegram_user_id is null or now() < fn_cfg_txt('reto_inicio')::timestamptz then return '[]'::jsonb; end if;
 
-  select string_agg(fn_html(fn_nombre(p)) || ': +' || fn_num(coalesce(x.pts, 0)) || ' pts (' || coalesce(x.n, 0) || ' evidencias)',
-                    E'\n' order by coalesce(x.pts, 0) desc)
-    into semanal
-    from participantes p
-    left join (select participante_id, sum(puntos) as pts, count(*) as n
-                 from evidencias
-                where estado in ('APROBADA', 'AUTO_APROBADA') and resuelta_en >= now() - interval '7 days'
-                group by participante_id) x on x.participante_id = p.id;
+  select count(*) into n from evidencias
+   where participante_id = p.id and estado in ('APROBADA', 'AUTO_APROBADA') and resuelta_en >= now() - interval '7 days';
 
-  return jsonb_build_array(fn_send(grupo,
-    E'📊 <b>Resumen semanal</b> — semana ' || least(semana, 52) || E' de 52\n\n'
-    || E'<b>Esta semana</b>\n' || semanal || E'\n\n'
-    || fn_texto_puntos() || E'\n\n'
-    || fn_texto_avance(null)));
+  return jsonb_build_array(fn_send(p.telegram_user_id,
+    E'📊 <b>Resumen semanal</b> — semana ' || least(semana, 52) || E' de 52\n'
+    || case when n = 0 then 'Esta semana no subiste ninguna evidencia.'
+            when n = 1 then 'Esta semana subiste 1 evidencia.'
+            else 'Esta semana subiste ' || n || ' evidencias.' end
+    || E'\n\n' || fn_texto_avance(p.id)));
 end $$;
 
 grant execute on all functions in schema public to reto_app;

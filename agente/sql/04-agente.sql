@@ -33,20 +33,19 @@ insert into config (clave, valor, descripcion) values
   ('ia_modelo', '"claude-haiku-4-5"', 'Modelo de Anthropic del agente (el más barato)'),
   ('ia_max_tokens', '350', 'Tope de tokens de salida por respuesta'),
   ('ia_mensajes_dia', '25', 'Mensajes a la IA por persona y día (hora Bogotá)'),
-  ('ia_tope_mes_usd', '3', 'Gasto máximo del mes en USD, sumando a todos; al llegar se apaga la IA'),
+  ('ia_tope_mes_usd', '5', 'Gasto máximo del mes en USD, sumando a todos; al llegar se apaga la IA'),
   ('ia_precio_entrada', '1', 'USD por millón de tokens de entrada (Haiku 4.5)'),
   ('ia_precio_salida', '5', 'USD por millón de tokens de salida (Haiku 4.5)'),
   ('ia_max_caracteres', '600', 'Largo máximo de un mensaje para la IA'),
   ('ia_memoria_min', '30', 'Minutos que el agente recuerda la conversación'),
   ('ia_memoria_turnos', '4', 'Mensajes previos que se le mandan al modelo'),
   ('recordatorio_anticipo_min', '15', 'Minutos de anticipación del primer aviso de un recordatorio'),
-  ('ia_grupo_probabilidad', '0.18', 'Probabilidad de que el bot se meta en una conversación del grupo'),
-  ('ia_grupo_cooldown_min', '40', 'Minutos mínimos entre dos intervenciones del bot en el grupo'),
-  ('ia_grupo_dia', '8', 'Máximo de intervenciones del bot en el grupo por día'),
-  ('ia_grupo_ultimo', 'null', 'Última vez que el bot opinó en el grupo (la maneja fn_grupo_puede_opinar)'),
   ('xenith_url', '"https://xenith.com.co"', 'URL del CRM para los enlaces'),
   ('xenith_sondeo_desde', 'null', 'Última consulta de novedades de Xenith (la maneja fn_xenith_novedades)')
 on conflict (clave) do nothing;
+
+-- El bot ya no vive en el grupo (12-dic-2026).
+delete from config where clave like 'ia_grupo_%';
 
 -- ------------------------------------------------------------ fechas en español
 
@@ -223,8 +222,22 @@ declare
   p participantes;
   u jsonb;
 begin
+  -- El asistente recibe SIEMPRE su resumen completo (agenda, cumpleaños,
+  -- recordatorios, pendientes y tareas), aunque Xenith no haya respondido.
+  select * into p from participantes where id = fn_asistente_id() and telegram_user_id is not null;
+  if p.id is not null then
+    u := fn_xenith_usuario(payload, p);
+    acts := acts || case when fn_cfg_txt('agenda_activa') = 'true'
+      then fn_accion('__agenda', jsonb_build_object('accion', 'resumen', 'chat_id', p.telegram_user_id,
+             'participante_id', p.id, 'tareas', u,
+             'timeMin', fn_iso(fn_hoy()::timestamp at time zone 'America/Bogota'),
+             'timeMax', fn_iso((fn_hoy() + 1)::timestamp at time zone 'America/Bogota')))
+      else fn_send(p.telegram_user_id, fn_resumen_manana(p.id, null, 'off', u)) end;
+  end if;
+
   if payload -> 'users' is null then return acts; end if;
-  for p in select * from participantes where telegram_user_id is not null and xenith_email is not null order by id loop
+  for p in select * from participantes where telegram_user_id is not null and xenith_email is not null
+              and id is distinct from fn_asistente_id() order by id loop
     u := fn_xenith_usuario(payload, p);
     if u is null then continue; end if;
     if jsonb_array_length(u -> 'asignadas') + jsonb_array_length(u -> 'porVotar') + jsonb_array_length(u -> 'porAprobar') = 0 then
@@ -281,6 +294,7 @@ language sql stable as $$
   select coalesce(E'⏰ <b>Recordatorios pendientes</b>\n' || string_agg(
            '#' || r.id || ' · ' || fn_fecha_corta(r.vence_en)
            || case when r.anticipo_min > 0 then ' <i>(aviso ' || r.anticipo_min || ' min antes)</i>' else '' end
+           || coalesce(' 🔁 <i>' || fn_repetir_texto(r.repetir, r.vence_en) || '</i>', '')
            || ' — ' || fn_html(r.texto)
            || case when r.para <> pid then ' <i>(para ' || fn_html(fn_nombre(d)) || ')</i>'
                    when r.creado_por is distinct from pid then ' <i>(de ' || fn_html(fn_nombre(c)) || ')</i>'
@@ -293,40 +307,7 @@ language sql stable as $$
    where r.estado = 'PENDIENTE' and pid in (r.para, r.creado_por)
 $$;
 
--- ------------------------------------------------------------ vida en el grupo
-
-/**
- * ¿El bot se mete en esta conversación?
- *
- * Tres frenos, en este orden: que no hable encima de sí mismo (cooldown), que
- * no se vuelva plaga (tope diario) y que no conteste todo (probabilidad). Un
- * bot que responde cada mensaje deja de ser gracioso en dos días; uno que cae
- * de vez en cuando se siente parte del parche.
- *
- * Consume la decisión: si dice que sí, deja marcado el momento, así que dos
- * mensajes seguidos no pueden colarse los dos.
- */
-create or replace function fn_grupo_puede_opinar() returns boolean
-language plpgsql as $$
-declare
-  ultimo timestamptz := nullif(fn_cfg_txt('ia_grupo_ultimo'), '')::timestamptz;
-  hoy int;
-begin
-  if ultimo is not null
-     and ultimo > now() - make_interval(mins => fn_cfg_txt('ia_grupo_cooldown_min')::int) then
-    return false;
-  end if;
-
-  select count(*) into hoy from uso_ia
-   where herramienta = '__grupo'
-     and (creado_en at time zone 'America/Bogota')::date = (now() at time zone 'America/Bogota')::date;
-  if hoy >= fn_cfg_txt('ia_grupo_dia')::int then return false; end if;
-
-  if random() >= fn_cfg_txt('ia_grupo_probabilidad')::numeric then return false; end if;
-
-  update config set valor = to_jsonb(now()) where clave = 'ia_grupo_ultimo';
-  return true;
-end $$;
+drop function if exists fn_grupo_puede_opinar();
 
 -- ------------------------------------------------------------ agente de IA
 
@@ -350,9 +331,10 @@ declare
   yo participantes;
   chat bigint := (p ->> 'chat_id')::bigint;
   texto text := trim(coalesce(p ->> 'texto', ''));
-  -- 'privado' (por defecto), 'grupo' (se metió en la conversación) o
-  -- 'arenga' (el reloj le pidió que joda a los que no han hecho nada).
+  -- 'privado' (por defecto) o 'arenga' (el aviso diario del reto).
   modo text := coalesce(p ->> 'modo', 'privado');
+  en_reto boolean;
+  asistente boolean;
   hoy_n int;
   mes_usd numeric;
   historial jsonb;
@@ -362,33 +344,38 @@ declare
   herramientas jsonb;
 begin
   select * into yo from participantes where id = (p ->> 'participante_id')::int;
-  if chat is null then return jsonb_build_object('ok', false, 'acts', '[]'::jsonb); end if;
-  -- La arenga la dispara el reloj, no una persona: no hay `yo`.
-  if yo.id is null and modo <> 'arenga' then
-    return jsonb_build_object('ok', false, 'acts', '[]'::jsonb);
-  end if;
+  if chat is null or yo.id is null then return jsonb_build_object('ok', false, 'acts', '[]'::jsonb); end if;
+  en_reto := yo.id = fn_reto_id();
+  asistente := yo.id = fn_asistente_id();
+
+  -- Correo entrante: clasificación con herramienta forzada (06-asistente.sql)
+  if modo = 'correo' then return fn_correo_preparar(p, yo); end if;
 
   -- Una nota de voz transcrita se alarga sola: se le da el doble de margen.
-  if length(texto) > fn_cfg_txt('ia_max_caracteres')::int * (case when (p ->> 'voz')::boolean then 2 else 1 end) then
+  if modo = 'privado' and length(texto) > fn_cfg_txt('ia_max_caracteres')::int * (case when (p ->> 'voz')::boolean then 2 else 1 end) then
     return jsonb_build_object('ok', false, 'acts', jsonb_build_array(fn_send(chat,
       '✂️ Ese mensaje es muy largo para mí (máximo ' || fn_cfg_txt('ia_max_caracteres') || ' caracteres). ¿Me lo resumes?')));
   end if;
 
   select count(*) into hoy_n from uso_ia
    where participante_id = yo.id
-     and herramienta is distinct from '__grupo'
+     and coalesce(herramienta, '') not in ('__grupo', '__arenga')
      and (creado_en at time zone 'America/Bogota')::date = ahora::date;
   if modo = 'privado' and hoy_n >= fn_cfg_txt('ia_mensajes_dia')::int then
     return jsonb_build_object('ok', false, 'acts', jsonb_build_array(fn_send(chat,
       '🔋 Llegaste al límite de ' || fn_cfg_txt('ia_mensajes_dia') || ' mensajes con la IA por hoy. '
-      || 'Mañana sigo. Mientras tanto funcionan /tareas, /recordatorios y /metas.')));
+      || 'Mañana sigo. Mientras tanto funcionan /tareas y /recordatorios.')));
   end if;
 
   select coalesce(sum(costo_usd), 0) into mes_usd from uso_ia
    where date_trunc('month', creado_en at time zone 'America/Bogota') = date_trunc('month', ahora);
   if mes_usd >= fn_cfg_txt('ia_tope_mes_usd')::numeric then
+    -- El aviso diario sale igual, con su texto de respaldo.
+    if modo = 'arenga' then
+      return jsonb_build_object('ok', false, 'acts', jsonb_build_array(fn_send(chat, p ->> 'fallback')));
+    end if;
     return jsonb_build_object('ok', false, 'acts', jsonb_build_array(fn_send(chat,
-      '🔋 La IA llegó al tope de gasto de este mes. Vuelve el 1.º. Mientras tanto funcionan /tareas, /recordatorios y /metas.')));
+      '🔋 La IA llegó al tope de gasto de este mes. Vuelve el 1.º. Mientras tanto funcionan /tareas y /recordatorios.')));
   end if;
 
   -- Memoria corta: últimos turnos recientes, empezando siempre por un mensaje del usuario
@@ -406,8 +393,10 @@ begin
 
   sistema := 'Eres YARVINSON, el bot del parche de Xenith, y hablas por privado con ' || fn_nombre(yo)
     || '. El combo son Camilo, Nicolás y David (alias Potro): tres socios que se joden entre ellos todo el día.' || E'\n'
-    || 'Ayudas con tres cosas y nada más: recordatorios personales (crear, ver, cambiar, cancelar), '
-    || 'las tareas del CRM de Xenith (las suyas o las de otro, si pregunta) y el avance del reto anual. '
+    || 'Ayudas con estas cosas y nada más: recordatorios personales (crear, ver, cambiar, cancelar) '
+    || 'y las tareas del CRM de Xenith (las suyas o las de otro, si pregunta)'
+    || case when en_reto then '; además llevas el avance de su reto anual (Nicolás y David se bajaron, solo lo sigue él). '
+            else '. El reto anual ya no corre para esta persona: no hables de metas ni de evidencias. ' end
     || 'Si preguntan cuánto se ha gastado o consumido el bot, usa ver_consumo.' || E'\n'
     || 'TU TONO (esto es lo que te hace tú):' || E'\n'
     || '- Colombiano, callejero y mamagallista. Parcero, marica, güevón, no joda, hágale pues, qué pereza, '
@@ -428,8 +417,9 @@ begin
     || '- Las fechas relativas (mañana, el viernes, en 2 horas) se calculan desde la fecha actual que llega en cada mensaje, hora de Bogotá.' || E'\n'
     || '- Si preguntan por otra persona del equipo, usa ver_tareas_xenith con esa persona.' || E'\n'
     || '- Texto plano, sin markdown, sin emojis de más (uno basta).' || E'\n'
-    || '- Si piden algo fuera de esto, los mandas a volar en una frase y mencionas /tareas, /equipo, /recordatorios o /metas.' || E'\n'
-    || '- Una de las metas del reto se llama "Maria"; nunca escribas otro nombre para ella.';
+    || '- Si piden algo fuera de esto, los mandas a volar en una frase y mencionas /tareas, /equipo o /recordatorios'
+    || case when en_reto then ' o /metas' else '' end || '.'
+    || case when asistente then fn_asistente_prompt() else '' end;
 
   herramientas := jsonb_build_array(
     jsonb_build_object('name', 'crear_recordatorio',
@@ -440,7 +430,10 @@ begin
           'texto', jsonb_build_object('type', 'string', 'description', 'Qué hay que recordar, corto y claro.'),
           'fecha_hora', jsonb_build_object('type', 'string', 'description', 'LA HORA DEL EVENTO en Bogotá, formato YYYY-MM-DD HH:MM (24 h). El aviso sale antes, no a esta hora.'),
           'avisar_antes_min', jsonb_build_object('type', 'integer', 'description', 'Minutos de anticipación del aviso. Por defecto 15; súbelo si piden "avísame media hora antes".'),
-          'para', jsonb_build_object('type', 'string', 'enum', destinos, 'description', '"yo" si es para quien escribe.')))),
+          'para', jsonb_build_object('type', 'string', 'enum', destinos, 'description', '"yo" si es para quien escribe.'))
+        || case when asistente then jsonb_build_object('repetir', jsonb_build_object('type', 'string',
+             'enum', jsonb_build_array('diario', 'laborables', 'semanal', 'mensual', 'anual'),
+             'description', 'Solo si se repite ("todos los días", "cada lunes", "el 5 de cada mes").')) else '{}'::jsonb end)),
     jsonb_build_object('name', 'ver_recordatorios',
       'description', 'Lista los recordatorios pendientes de quien escribe (con su número #id).',
       'input_schema', jsonb_build_object('type', 'object', 'additionalProperties', false, 'properties', '{}'::jsonb)),
@@ -451,7 +444,9 @@ begin
         'properties', jsonb_build_object(
           'id', jsonb_build_object('type', 'integer'),
           'fecha_hora', jsonb_build_object('type', 'string', 'description', 'Nueva fecha y hora, YYYY-MM-DD HH:MM.'),
-          'texto', jsonb_build_object('type', 'string')))),
+          'texto', jsonb_build_object('type', 'string'))
+        || case when asistente then jsonb_build_object('repetir', jsonb_build_object('type', 'string',
+             'enum', jsonb_build_array('nunca', 'diario', 'laborables', 'semanal', 'mensual', 'anual'))) else '{}'::jsonb end)),
     jsonb_build_object('name', 'cancelar_recordatorio',
       'description', 'Cancela un recordatorio pendiente por su #id.',
       'input_schema', jsonb_build_object('type', 'object', 'additionalProperties', false,
@@ -465,56 +460,29 @@ begin
         'properties', jsonb_build_object(
           'persona', jsonb_build_object('type', 'string', 'enum', destinos || '["todos"]'::jsonb,
             'description', '"yo" o se omite para las propias.')))),
-    jsonb_build_object('name', 'ver_metas_reto',
-      'description', 'Muestra el avance de quien escribe en sus metas del reto anual.',
-      'input_schema', jsonb_build_object('type', 'object', 'additionalProperties', false, 'properties', '{}'::jsonb)),
     jsonb_build_object('name', 'ver_consumo',
       'description', 'Muestra cuánto se ha gastado el bot: IA (Haiku), voz (ElevenLabs), transcripción (Groq) y servidor (Railway).',
       'input_schema', jsonb_build_object('type', 'object', 'additionalProperties', false, 'properties', '{}'::jsonb)));
-
-  -- En el grupo el bot es un contertulio, no un asistente: ni herramientas ni
-  -- memoria, una sola línea y permiso explícito para quedarse callado.
-  if modo = 'grupo' then
-    sistema := 'Eres YARVINSON, el bot del parche. Estás en el grupo de WhatsApp... perdón, de Telegram, de Xenith: Camilo, Nicolás y David (Potro), '
-      || 'tres socios que se joden entre ellos todo el día y tienen un reto de un año con plata de por medio.' || E'\n'
-      || 'Acabas de leer un mensaje del grupo. Suelta UNA sola línea, corta, colombiana y mamagallista, como un cuarto '
-      || 'integrante que se mete a joder. Parcero, marica, güevón, no joda, hágale pues, deje de gaminear.' || E'\n'
-      || 'Reglas: máximo 15 palabras. Nada de saludar, explicar, ofrecer ayuda ni hacer preguntas de asistente. '
-      || 'No repitas lo que dijeron. Si no se te ocurre nada bueno, responde exactamente: NADA' || E'\n'
-      || 'Una de las metas del reto se llama "Maria"; nunca escribas otro nombre para ella.';
-    -- Nota de voz en el grupo: contesta siempre, y lo que escriba sale hablado.
-    if (p ->> 'voz')::boolean then
-      sistema := replace(sistema, 'Si no se te ocurre nada bueno, responde exactamente: NADA',
-          'Te mandaron una NOTA DE VOZ y tu respuesta sale como nota de voz con tu voz de costeño: contesta SIEMPRE, '
-        || 'sin emojis ni símbolos. Exagerado, altanero, bien grosero y MUY ALEGRE, riéndote ("jajaja"), pero con frases claras que se entiendan: "¡Eche, no joda!", "¡Ajááá!", "mamón", "pendejo", '
-        || '"me tienes mamao". Se burla de la pereza, no de la persona: nada de familia, racismo ni sexismo.');
-    end if;
-    return jsonb_build_object('ok', true,
-      'ctx', jsonb_build_object('participante_id', yo.id, 'chat_id', chat, 'texto', texto,
-                                'modo', 'grupo', 'reply_to', p ->> 'reply_to',
-                                'voz', coalesce((p ->> 'voz')::boolean, false)),
-      'body', jsonb_build_object(
-        'model', fn_cfg_txt('ia_modelo'),
-        'max_tokens', 100,
-        'system', sistema,
-        'messages', jsonb_build_array(jsonb_build_object('role', 'user', 'content',
-          fn_nombre(yo) || ' escribió en el grupo: ' || texto))));
+  if asistente then herramientas := herramientas || fn_asistente_herramientas(); end if;
+  if en_reto then
+    herramientas := herramientas || jsonb_build_array(jsonb_build_object('name', 'ver_metas_reto',
+      'description', 'Muestra el avance de quien escribe en sus metas del reto anual.',
+      'input_schema', jsonb_build_object('type', 'object', 'additionalProperties', false, 'properties', '{}'::jsonb)));
   end if;
 
   if modo = 'arenga' then
-    sistema := 'Eres YARVINSON, el bot del reto anual del parche de Xenith: Camilo, Nicolás y David (Potro). '
-      || 'Tu trabajo ahora es joderlos para que no abandonen el reto.' || E'\n'
-      || 'Con los datos que te paso, escribe UNA arenga de máximo 25 palabras: colombiana, grosera, mamagallista y '
-      || 'con nombre propio. Si alguien lleva días sin subir nada, se lo echas en cara. Si todos cumplieron, los felicitas seco.' || E'\n'
-      || 'Nada de listas, nada de emojis de más (uno basta), nada de explicar el reto: ellos ya saben qué es. '
-      || 'No inventes datos: usa solo los que te doy.' || E'\n'
-      || 'Una de las metas del reto se llama "Maria"; nunca escribas otro nombre para ella.';
+    sistema := 'Eres YARVINSON, el bot de Xenith. ' || fn_nombre(yo) || ' sigue solo con su reto de un año '
+      || '(sus compañeros se bajaron) y tú le escribes por privado UNA vez al día para que no lo abandone.' || E'\n'
+      || 'Con los datos que te paso, escríbele UN mensaje de máximo 30 palabras: colombiano, mamagallista, directo '
+      || 'y con su nombre. Si lleva días sin subir nada, se lo echas en cara; si te pido preguntarle por una meta, '
+      || 'pregúntale por ella.' || E'\n'
+      || 'Nada de listas, un emoji como mucho, nada de explicar el reto. No inventes datos: usa solo los que te doy.';
     return jsonb_build_object('ok', true,
-      'ctx', jsonb_build_object('chat_id', chat, 'modo', 'arenga',
-                                'menciones', p ->> 'menciones', 'fallback', p ->> 'fallback'),
+      'ctx', jsonb_build_object('participante_id', yo.id, 'chat_id', chat, 'modo', 'arenga',
+                                'fallback', p ->> 'fallback'),
       'body', jsonb_build_object(
         'model', fn_cfg_txt('ia_modelo'),
-        'max_tokens', 120,
+        'max_tokens', 150,
         'system', sistema,
         'messages', jsonb_build_array(jsonb_build_object('role', 'user', 'content', texto))));
   end if;
@@ -569,43 +537,28 @@ declare
 begin
   select * into yo from participantes where id = (ctx ->> 'participante_id')::int;
 
-  -- Grupo y arenga: una sola línea, sin herramientas y sin memoria.
-  if (ctx ->> 'modo') in ('grupo', 'arenga') then
+  if ctx ->> 'modo' = 'correo' then return fn_correo_clasificado(ctx, resp); end if;
+
+  -- Aviso diario del reto: una sola línea, sin herramientas y sin memoria.
+  if ctx ->> 'modo' = 'arenga' then
     select string_agg(b ->> 'text', E'\n') into texto_modelo
       from jsonb_array_elements(coalesce(resp -> 'content', '[]'::jsonb)) b
      where b ->> 'type' = 'text';
     texto_modelo := trim(coalesce(texto_modelo, ''));
 
     insert into uso_ia (participante_id, tokens_entrada, tokens_salida, costo_usd, herramienta, error)
-    values (coalesce(yo.id, 1), tin, tout,
+    values (coalesce(yo.id, fn_reto_id()), tin, tout,
             (tin * fn_cfg_txt('ia_precio_entrada')::numeric + tout * fn_cfg_txt('ia_precio_salida')::numeric) / 1000000,
-            '__' || (ctx ->> 'modo'),
+            '__arenga',
             case when resp -> 'content' is null then left(resp::text, 300) end);
 
-    if ctx ->> 'modo' = 'arenga' then
-      -- Si el modelo falla, igual sale el reclamo: el texto de respaldo lo
-      -- armó SQL antes de llamarlo.
-      if texto_modelo = '' or resp -> 'content' is null then
-        texto_modelo := coalesce(ctx ->> 'fallback', '');
-        if texto_modelo = '' then return acts; end if;
-        return jsonb_build_array(fn_send(chat, texto_modelo));
-      end if;
-      -- Las menciones las pone SQL: así el tag de Telegram siempre funciona,
-      -- diga lo que diga el modelo.
-      return jsonb_build_array(fn_send(chat,
-        fn_html(texto_modelo) || coalesce(E'\n' || (ctx ->> 'menciones'), '')));
+    -- Si el modelo falla, igual sale el aviso: el respaldo lo armó SQL antes.
+    if texto_modelo = '' or resp -> 'content' is null then
+      texto_modelo := coalesce(ctx ->> 'fallback', '');
+      if texto_modelo = '' then return acts; end if;
+      return jsonb_build_array(fn_send(chat, texto_modelo));
     end if;
-
-    -- En el grupo, quedarse callado es una respuesta válida.
-    if texto_modelo = '' or upper(texto_modelo) = 'NADA' or resp -> 'content' is null then
-      return acts;
-    end if;
-    if (ctx ->> 'voz')::boolean then
-      return jsonb_build_array(fn_voz_respuesta(yo, chat, fn_html(texto_modelo),
-        nullif(ctx ->> 'reply_to', '')::bigint));
-    end if;
-    return jsonb_build_array(fn_send(chat, fn_html(texto_modelo), null,
-      nullif(ctx ->> 'reply_to', '')::bigint));
+    return jsonb_build_array(fn_send(chat, fn_html(texto_modelo)));
   end if;
 
   if yo.id is null then return acts; end if;
@@ -613,7 +566,7 @@ begin
   if resp -> 'content' is null then
     insert into uso_ia (participante_id, error)
     values (yo.id, left(coalesce(resp -> 'error' ->> 'message', resp::text), 500));
-    return jsonb_build_array(fn_send(chat, '⚠️ No pude pensar ahora mismo. Intenta en un rato, o usa /tareas, /recordatorios o /metas.'));
+    return jsonb_build_array(fn_send(chat, '⚠️ No pude pensar ahora mismo. Intenta en un rato, o usa /tareas o /recordatorios.'));
   end if;
 
   select b into bloque from jsonb_array_elements(resp -> 'content') b where b ->> 'type' = 'tool_use' limit 1;
@@ -632,13 +585,15 @@ begin
       respuesta := 'Solo programo recordatorios para el próximo año como mucho.';
     else
       res := fn_crear_recordatorio(yo.telegram_user_id, coalesce(inp ->> 'para', 'yo'),
-        left(trim(inp ->> 'texto'), 300), cuando, (inp ->> 'avisar_antes_min')::int);
+        left(trim(inp ->> 'texto'), 300), cuando, (inp ->> 'avisar_antes_min')::int,
+        case when yo.id = fn_asistente_id() then inp ->> 'repetir' end);
       if (res ->> 'ok')::boolean then
         select * into otro from participantes p where p.id = (select para from recordatorios where id = (res ->> 'id')::int);
         respuesta := '⏰ Listo (#' || (res ->> 'id') || '): '
           || case when otro.id = yo.id then 'te aviso' else 'le aviso a ' || fn_html(fn_nombre(otro)) end
           || ' ' || (res ->> 'anticipo_min') || ' min antes de «'
-          || fn_html(left(trim(inp ->> 'texto'), 300)) || '» (' || fn_fecha_corta(cuando) || ').'
+          || fn_html(left(trim(inp ->> 'texto'), 300)) || '» (' || fn_fecha_corta(cuando) || ')'
+          || coalesce(', ' || fn_repetir_texto(nullif(inp ->> 'repetir', 'nunca'), cuando), '') || '.'
           || case when otro.id <> yo.id and otro.telegram_user_id is null
                   then E'\n⚠️ ' || fn_html(fn_nombre(otro)) || ' aún no se ha registrado en el bot, así que no le llegará.' else '' end;
       else
@@ -663,7 +618,9 @@ begin
                coalesce(cuando, vence_en)
                  - make_interval(mins => coalesce((inp ->> 'avisar_antes_min')::int, anticipo_min)),
                now()),
-             avisos_enviados = case when cuando is not null then 0 else avisos_enviados end
+             avisos_enviados = case when cuando is not null then 0 else avisos_enviados end,
+             repetir = case when inp ? 'repetir' and yo.id = fn_asistente_id()
+                            then nullif(inp ->> 'repetir', 'nunca') else repetir end
        where id = (inp ->> 'id')::int and estado = 'PENDIENTE' and yo.id in (para, creado_por)
       returning * into r;
       respuesta := case when r.id is null then 'No encontré ese recordatorio entre tus pendientes.'
@@ -708,7 +665,14 @@ begin
     acts := jsonb_build_array(fn_accion('__consumo', jsonb_build_object('chat_id', chat, 'participante_id', yo.id)));
     memoria := '(le mostré el consumo del bot)';
 
-  elsif herr = 'ver_metas_reto' then
+  elsif herr in ('anotar', 'ver_notas', 'cerrar_nota', 'registrar_gasto', 'ver_gastos', 'corregir_gasto', 'guardar_cumpleanos',
+                 'ver_cumpleanos', 'ver_agenda', 'crear_evento') and yo.id = fn_asistente_id() then
+    res := fn_asistente_herramienta(yo, herr, inp, chat);
+    respuesta := res ->> 'respuesta';
+    acts := coalesce(res -> 'acts', '[]'::jsonb);
+    memoria := res ->> 'memoria';
+
+  elsif herr = 'ver_metas_reto' and yo.id = fn_reto_id() then
     respuesta := fn_texto_avance(yo.id);
     memoria := '(le mostré el avance de sus metas del reto)';
 

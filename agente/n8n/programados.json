@@ -21,11 +21,11 @@
     },
     {
       "id": "c1b2c3d4-0003-4000-8000-000000000003",
-      "name": "12, 15, 18 y 21 h",
+      "name": "Cada hora 7–21 h (aviso del reto)",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [0, 200],
-      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "0 12,15,18,21 * * *" }] } }
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "0 7-21 * * *" }] } }
     },
     {
       "id": "c1b2c3d4-0003-4000-8000-000000000004",
@@ -163,7 +163,7 @@
   "connections": {
     "Cada 15 min": { "main": [[{ "node": "Auto-aprobar y recordatorios", "type": "main", "index": 0 }]] },
     "Auto-aprobar y recordatorios": { "main": [[{ "node": "Ejecutar acciones", "type": "main", "index": 0 }]] },
-    "12, 15, 18 y 21 h": { "main": [[{ "node": "Quién no ha subido evidencia", "type": "main", "index": 0 }]] },
+    "Cada hora 7–21 h (aviso del reto)": { "main": [[{ "node": "Quién no ha subido evidencia", "type": "main", "index": 0 }]] },
     "Quién no ha subido evidencia": { "main": [[{ "node": "Ejecutar acciones", "type": "main", "index": 0 }]] },
     "Domingo 7 pm": { "main": [[{ "node": "Resumen semanal", "type": "main", "index": 0 }]] },
     "Resumen semanal": { "main": [[{ "node": "Ejecutar acciones", "type": "main", "index": 0 }]] },
