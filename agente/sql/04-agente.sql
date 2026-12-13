@@ -411,6 +411,9 @@ begin
     || '- Usa una herramienta SOLO si el mensaje ACTUAL la pide. Si es charla, un chiste, un insulto o un reclamo '
     || '("¿qué pasó?", "¿ya me respondes?"), contéstale tú con una frase, sin herramienta. Lo que ya mostraste '
     || '(las líneas entre paréntesis del historial) no se repite a menos que lo pidan otra vez.' || E'\n'
+    || '- Esas líneas entre paréntesis son notas internas de lo que hizo el sistema, NO respuestas: nunca escribas '
+    || 'texto entre paréntesis ni digas que registraste, anotaste, agendaste o guardaste algo. Para hacerlo, '
+    || 'LLAMA la herramienta; si no la llamas, no pasó nada.' || E'\n'
     || '- Para crear un recordatorio necesitas qué y cuándo. Si falta la hora, pregunta en UNA frase.' || E'\n'
     || '- En fecha_hora va LA HORA DEL EVENTO, no la del aviso: el bot avisa 15 min antes por defecto. '
     || 'Si piden otra anticipación ("avísame una hora antes"), usa avisar_antes_min.' || E'\n'
@@ -534,6 +537,7 @@ declare
   res jsonb;
   cuando timestamptz;
   r recordatorios;
+  sin_memoria boolean := false;
 begin
   select * into yo from participantes where id = (ctx ->> 'participante_id')::int;
 
@@ -676,6 +680,14 @@ begin
     respuesta := fn_texto_avance(yo.id);
     memoria := '(le mostré el avance de sus metas del reto)';
 
+  -- Sin herramienta pero diciendo que hizo algo (o imitando las notas internas
+  -- de la memoria): es mentira, no se guardó nada. Se avisa y no se memoriza,
+  -- para que el error no se copie en el siguiente turno.
+  elsif trim(coalesce(texto_modelo, '')) ~ '^[\(\[]'
+     or (texto_modelo ~* '(registr|anot|agend|guard|program|borr|cancel|cre)[eé]{1,2}\M' and texto_modelo !~ '\?') then
+    respuesta := '⚠️ Me enredé y no alcancé a hacerlo. Repítemelo, porfa.';
+    sin_memoria := true;
+
   else
     respuesta := fn_html(coalesce(nullif(trim(texto_modelo), ''), '🤔 No te entendí. ¿Me lo dices de otra forma?'));
   end if;
@@ -692,10 +704,12 @@ begin
           (tin * fn_cfg_txt('ia_precio_entrada')::numeric + tout * fn_cfg_txt('ia_precio_salida')::numeric) / 1000000,
           herr);
 
-  insert into chat_ia (participante_id, rol, texto) values
+  insert into chat_ia (participante_id, rol, texto)
+  select * from (values
     (yo.id, 'user', ctx ->> 'texto'),
     (yo.id, 'assistant', left(coalesce(memoria,
-      replace(replace(replace(regexp_replace(respuesta, '<[^>]+>', '', 'g'), '&lt;', '<'), '&gt;', '>'), '&amp;', '&')), 600));
+      replace(replace(replace(regexp_replace(respuesta, '<[^>]+>', '', 'g'), '&lt;', '<'), '&gt;', '>'), '&amp;', '&')), 600))) v
+   where not sin_memoria;
   delete from chat_ia where creado_en < now() - interval '2 days';
 
   return acts;
